@@ -2,7 +2,7 @@ import type OnnxGraph from "../../ir/OnnxGraph.js";
 import OperationNode from "../../ir/OperationNode.js";
 import ConstantNode from "../../ir/ConstantNode.js";
 import TensorNode from "../../ir/TensorNode.js";
-import { GraphBuilder } from "../../ir/GraphBuilder.js";
+import OnnxEdge from "../../ir/OnnxEdge.js";
 import { DataType } from "../../ir/OnnxTypes.js";
 import {
     getFloatAttr,
@@ -13,11 +13,12 @@ import {
 } from "../../utils/index.js";
 import { BaseGraphPass } from "../GraphPass.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
-import { MutationPatch, UpdateNodeInputsAction } from "../tracking/GraphActions.js";
 import {
     asRewritableIntermediate,
     cleanupOrphanConstant,
     collectCapturedIds,
+    commitOptimizationPatch,
+    createOptimizationBuilder,
 } from "./OptimizationUtils.js";
 
 /**
@@ -29,6 +30,9 @@ import {
  * CGRA profiles) with exact mathematical equivalence:
  * `W'[c] = W[c] * scale[c] / sqrt(var[c] + eps)`
  * `B'[c] = (B[c] - mean[c]) * scale[c] / sqrt(var[c] + eps) + bnBias[c]`
+ *
+ * When a `HistoryManager` is passed to `run()`, all mutations go through
+ * `TrackedGraphBuilder` so the fold is 100% reversible via `historyManager.undo()`.
  */
 export class ConvBnFoldingPass extends BaseGraphPass {
     public override readonly name = "ConvBnFolding";
@@ -141,7 +145,16 @@ export class ConvBnFoldingPass extends BaseGraphPass {
             }
         }
 
-        const builder = new GraphBuilder(graph, `conv_bn_${convOp.id}`);
+        const bnOpId = bnOp.id;
+        const builder = createOptimizationBuilder(
+            graph,
+            `ConvBnFolding_${convOp.id}_${bnOpId}`,
+            `Fold BatchNormalization '${bnOpId}' into Conv '${convOp.id}'`,
+            `conv_bn_${convOp.id}`,
+            historyManager !== undefined,
+            historyManager,
+        );
+
         const newW = builder.createConstant(
             `w_folded_${convOp.id}`,
             makeTensorProto(dtype, wShape, foldedW),
@@ -153,71 +166,50 @@ export class ConvBnFoldingPass extends BaseGraphPass {
 
         // Detach old W / B edges from Conv and attach folded W / B
         for (const e of weightNode.outgoers.toArray()) {
-            if (e.target.id === convOp.id) e.remove();
+            if (e.target.id === convOp.id && e.is(OnnxEdge)) builder.removeEdge(e.as(OnnxEdge));
         }
         if (convBiasNode !== undefined) {
             for (const e of convBiasNode.outgoers.toArray()) {
-                if (e.target.id === convOp.id) e.remove();
+                if (e.target.id === convOp.id && e.is(OnnxEdge)) builder.removeEdge(e.as(OnnxEdge));
             }
         }
 
-        const oldConvInputIds = convInputs.map((n) => n.id);
-        const bnOpId = bnOp.id;
-        convOp.setInputs([convData, newW, newB]);
+        builder.updateOpInputs(convOp, [convData, newW, newB]);
         builder.addEdge(newW, convOp, dtype, wShape);
         builder.addEdge(newB, convOp, dtype, [outChannels]);
 
         // Rewire BN output uses to Conv's output tensor and remove BN
         const bnOut = bnOutputs[0];
-        const edgeConvToBn = graph.getEdge(convOut.id, bnOp.id);
-        if (edgeConvToBn) edgeConvToBn.remove();
+        for (const e of convOut.outgoers.toArray()) {
+            if (e.target.id === bnOp.id && e.is(OnnxEdge)) builder.removeEdge(e.as(OnnxEdge));
+        }
 
         if (bnOut.is(TensorNode) && bnOut.as(TensorNode).type === "output") {
             const bnOutTensor = bnOut.as(TensorNode);
-            const bnOutId = bnOutTensor.id;
-            const convToOutEdge = graph.getEdge(convOp.id, convOut.id);
-            if (convToOutEdge) convToOutEdge.remove();
-            const bnToOutEdge = graph.getEdge(bnOp.id, bnOutId);
-            if (bnToOutEdge) bnToOutEdge.remove();
-            bnOp.remove();
-            if (graph.hasNode(convOut.id)) convOut.remove();
+            builder.removeNode(bnOp);
+            builder.removeNode(convOut);
             builder.addEdge(convOp, bnOutTensor, bnOutTensor.literalType, bnOutTensor.shape);
         } else {
             builder.replaceAllUsesWith(bnOut, convOut);
-            bnOp.remove();
+            builder.removeNode(bnOp);
             if (graph.hasNode(bnOut.id) && bnOut.outgoers.length === 0) {
-                bnOut.remove();
+                builder.removeNode(bnOut);
             }
         }
 
         // Clean up orphaned original Conv/BN constant parameters
-        cleanupOrphanConstant(weightNode, graph, capturedIds);
-        cleanupOrphanConstant(convBiasNode, graph, capturedIds);
-        cleanupOrphanConstant(scaleNode, graph, capturedIds);
-        cleanupOrphanConstant(bnBiasNode, graph, capturedIds);
-        cleanupOrphanConstant(meanNode, graph, capturedIds);
-        cleanupOrphanConstant(varNode, graph, capturedIds);
+        cleanupOrphanConstant(weightNode, graph, capturedIds, builder);
+        cleanupOrphanConstant(convBiasNode, graph, capturedIds, builder);
+        cleanupOrphanConstant(scaleNode, graph, capturedIds, builder);
+        cleanupOrphanConstant(bnBiasNode, graph, capturedIds, builder);
+        cleanupOrphanConstant(meanNode, graph, capturedIds, builder);
+        cleanupOrphanConstant(varNode, graph, capturedIds, builder);
 
-        if (historyManager !== undefined) {
-            historyManager.pushPatch(
-                new MutationPatch(
-                    `ConvBnFolding_${convOp.id}_${bnOpId}`,
-                    `Fold BatchNormalization '${bnOpId}' into Conv '${convOp.id}'`,
-                    [
-                        new UpdateNodeInputsAction(convOp.id, oldConvInputIds, [
-                            convData.id,
-                            newW.id,
-                            newB.id,
-                        ]),
-                    ],
-                    {
-                        passName: this.name,
-                        sourceNodeIds: [convOp.id, bnOpId],
-                        sourceOpTypes: ["Conv", "BatchNormalization"],
-                    },
-                ),
-            );
-        }
+        commitOptimizationPatch(builder, historyManager, {
+            passName: this.name,
+            sourceNodeIds: [convOp.id, bnOpId],
+            sourceOpTypes: ["Conv", "BatchNormalization"],
+        });
 
         return true;
     }

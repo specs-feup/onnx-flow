@@ -1,7 +1,12 @@
 import fs from "fs";
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import OperationNode from "../../ir/OperationNode.js";
-import { findNodeRecursively, type MutationPatch } from "./GraphActions.js";
+import {
+    AddNodeAction,
+    findNodeRecursively,
+    UpdateNodeInputsAction,
+    type MutationPatch,
+} from "./GraphActions.js";
 import {
     setNodeMetadataHistory,
     type NodeHistoryEntry,
@@ -357,11 +362,15 @@ export class HistoryManager {
     }
 
     private stampLiveNodeHistory(patch: MutationPatch): void {
-        const touchedOps = new Set<string>([
-            ...patch.getAddedNodeIds(),
-            ...patch.getModifiedNodeIds(),
-        ]);
-        for (const id of touchedOps) {
+        const touchedOpIds = new Set<string>();
+        for (const action of patch.actions) {
+            if (action instanceof AddNodeAction && action.snapshot.kind === "OperationNode") {
+                touchedOpIds.add(action.snapshot.id);
+            } else if (action instanceof UpdateNodeInputsAction) {
+                touchedOpIds.add(action.nodeId);
+            }
+        }
+        for (const id of touchedOpIds) {
             const node = findNodeRecursively(this.graph, id);
             if (node !== undefined && node.is(OperationNode)) {
                 setNodeMetadataHistory(node.as(OperationNode), this.getNodeLineage(id));

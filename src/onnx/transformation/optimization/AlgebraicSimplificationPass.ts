@@ -4,7 +4,7 @@ import ConstantNode from "../../ir/ConstantNode.js";
 import RegionArgumentNode from "../../ir/RegionArgumentNode.js";
 import type { ValueNode } from "../../ir/OnnxTypes.js";
 import { DataType } from "../../ir/OnnxTypes.js";
-import { GraphBuilder } from "../../ir/GraphBuilder.js";
+import type { GraphBuilder } from "../../ir/GraphBuilder.js";
 import {
     getIntAttr,
     getIntsAttr,
@@ -14,10 +14,13 @@ import {
     toStaticShape,
 } from "../../utils/index.js";
 import { BaseGraphPass } from "../GraphPass.js";
+import type { HistoryManager } from "../tracking/HistoryManager.js";
 import {
     asRewritableIntermediate,
     cleanupOrphanConstant,
     collectCapturedIds,
+    commitOptimizationPatch,
+    createOptimizationBuilder,
 } from "./OptimizationUtils.js";
 
 const INT_DTYPES = new Set<DataType>([DataType.INT32, DataType.INT64]);
@@ -52,12 +55,15 @@ function isIdentityPerm(perm: readonly number[]): boolean {
 export class AlgebraicSimplificationPass extends BaseGraphPass {
     public override readonly name = "AlgebraicSimplification";
 
-    constructor(private readonly maxZeroFillElements: number = 4096) {
+    constructor(
+        private readonly maxZeroFillElements: number = 4096,
+        private readonly trackHistory: boolean = false,
+    ) {
         super();
     }
 
-    public override run(graph: OnnxGraph.Class): boolean {
-        let globalChanged = this.runOnRegions(graph);
+    public override run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
+        let globalChanged = this.runOnRegions(graph, historyManager);
         const capturedIds = collectCapturedIds(graph);
 
         let localChanged = true;
@@ -73,7 +79,7 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
                 const outTensor = asRewritableIntermediate(outputs[0], capturedIds);
                 if (outTensor === undefined || outTensor.outgoers.length === 0) continue;
 
-                if (this.trySimplifyOp(op, outTensor, graph, capturedIds)) {
+                if (this.trySimplifyOp(op, outTensor, graph, capturedIds, historyManager)) {
                     localChanged = true;
                     globalChanged = true;
                 }
@@ -89,20 +95,38 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
         replacement: ValueNode,
         graph: OnnxGraph.Class,
         capturedIds: Set<string>,
+        historyManager?: HistoryManager,
+        existingBuilder?: GraphBuilder,
     ): boolean {
         if (!graph.hasNode(replacement.id) || replacement.is(RegionArgumentNode)) return false;
+        const opId = op.id;
+        const opType = op.type;
         const inputs = op.getInputs() ?? [];
-        const builder = new GraphBuilder(graph, `alg_${op.id}`);
+        const builder =
+            existingBuilder ??
+            createOptimizationBuilder(
+                graph,
+                `AlgSimp_${opId}`,
+                `Simplify ${opType} '${opId}'`,
+                `alg_${opId}`,
+                this.trackHistory,
+                historyManager,
+            );
         builder.replaceAllUsesWith(outTensor, replacement);
-        op.remove();
+        builder.removeNode(op);
         if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
-            outTensor.remove();
+            builder.removeNode(outTensor);
         }
         for (const inp of inputs) {
             if (inp.id !== replacement.id) {
-                cleanupOrphanConstant(inp, graph, capturedIds);
+                cleanupOrphanConstant(inp, graph, capturedIds, builder);
             }
         }
+        commitOptimizationPatch(builder, historyManager, {
+            passName: this.name,
+            sourceNodeIds: [opId],
+            sourceOpTypes: [opType],
+        });
         return true;
     }
 
@@ -111,6 +135,7 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
         outTensor: ValueNode,
         graph: OnnxGraph.Class,
         capturedIds: Set<string>,
+        historyManager?: HistoryManager,
     ): boolean {
         const inputs = op.getInputs() ?? [];
 
@@ -118,10 +143,10 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
         if ((op.type === "Add" || op.type === "Sub") && inputs.length === 2) {
             const [a, b] = inputs;
             if (isAllValue(b, 0) && sameKnownShape(a, outTensor)) {
-                return this.bypassWith(op, outTensor, a, graph, capturedIds);
+                return this.bypassWith(op, outTensor, a, graph, capturedIds, historyManager);
             }
             if (op.type === "Add" && isAllValue(a, 0) && sameKnownShape(b, outTensor)) {
-                return this.bypassWith(op, outTensor, b, graph, capturedIds);
+                return this.bypassWith(op, outTensor, b, graph, capturedIds, historyManager);
             }
         }
 
@@ -129,10 +154,10 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
         if ((op.type === "Mul" || op.type === "Div") && inputs.length === 2) {
             const [a, b] = inputs;
             if (isAllValue(b, 1) && sameKnownShape(a, outTensor)) {
-                return this.bypassWith(op, outTensor, a, graph, capturedIds);
+                return this.bypassWith(op, outTensor, a, graph, capturedIds, historyManager);
             }
             if (op.type === "Mul" && isAllValue(a, 1) && sameKnownShape(b, outTensor)) {
-                return this.bypassWith(op, outTensor, b, graph, capturedIds);
+                return this.bypassWith(op, outTensor, b, graph, capturedIds, historyManager);
             }
             if (
                 op.type === "Mul" &&
@@ -142,12 +167,27 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
                 const outShape = toStaticShape(outTensor.shape);
                 const size = outShape.reduce((acc, d) => acc * d, 1);
                 if (!outShape.includes(-1) && size <= this.maxZeroFillElements) {
-                    const builder = new GraphBuilder(graph, `alg_zero_${op.id}`);
+                    const builder = createOptimizationBuilder(
+                        graph,
+                        `AlgZero_${op.id}`,
+                        `Fold integer Mul-by-zero '${op.id}'`,
+                        `alg_zero_${op.id}`,
+                        this.trackHistory,
+                        historyManager,
+                    );
                     const zeroConst = builder.createConstant(
                         `zero_${op.id}`,
                         makeTensorProto(outTensor.literalType, outShape, new Array(size).fill(0)),
                     );
-                    return this.bypassWith(op, outTensor, zeroConst, graph, capturedIds);
+                    return this.bypassWith(
+                        op,
+                        outTensor,
+                        zeroConst,
+                        graph,
+                        capturedIds,
+                        historyManager,
+                        builder,
+                    );
                 }
             }
         }
@@ -156,7 +196,14 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
         if (op.type === "Cast" && inputs.length === 1) {
             const to = getIntAttr(op, "to", DataType.UNDEFINED) as DataType;
             if (to !== DataType.UNDEFINED && inputs[0].literalType === to) {
-                return this.bypassWith(op, outTensor, inputs[0], graph, capturedIds);
+                return this.bypassWith(
+                    op,
+                    outTensor,
+                    inputs[0],
+                    graph,
+                    capturedIds,
+                    historyManager,
+                );
             }
         }
 
@@ -168,7 +215,7 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
                 const defaultPerm = Array.from({ length: rank }, (_, i) => rank - 1 - i);
                 const perm = getIntsAttr(op, "perm", defaultPerm);
                 if (perm.length === rank && isIdentityPerm(perm)) {
-                    return this.bypassWith(op, outTensor, src, graph, capturedIds);
+                    return this.bypassWith(op, outTensor, src, graph, capturedIds, historyManager);
                 }
 
                 // Compose Transpose(Transpose(x, p1), p2) -> Transpose(x, p2[p1])
@@ -184,9 +231,23 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
                         if (p1.length === rank && perm.length === rank) {
                             const composed = perm.map((p) => p1[p]);
                             if (isIdentityPerm(composed)) {
-                                return this.bypassWith(op, outTensor, grandIn, graph, capturedIds);
+                                return this.bypassWith(
+                                    op,
+                                    outTensor,
+                                    grandIn,
+                                    graph,
+                                    capturedIds,
+                                    historyManager,
+                                );
                             }
-                            const builder = new GraphBuilder(graph, `alg_tr_${op.id}`);
+                            const builder = createOptimizationBuilder(
+                                graph,
+                                `AlgComposeTr_${op.id}`,
+                                `Compose chained Transpose '${op.id}'`,
+                                `alg_tr_${op.id}`,
+                                this.trackHistory,
+                                historyManager,
+                            );
                             const [newTr] = builder.createOp(
                                 "Transpose",
                                 [grandIn],
@@ -198,7 +259,15 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
                                     },
                                 ],
                             );
-                            return this.bypassWith(op, outTensor, newTr, graph, capturedIds);
+                            return this.bypassWith(
+                                op,
+                                outTensor,
+                                newTr,
+                                graph,
+                                capturedIds,
+                                historyManager,
+                                builder,
+                            );
                         }
                     }
                 }
@@ -221,14 +290,29 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
                     graph.hasNode(grandIn.id) &&
                     !grandIn.is(RegionArgumentNode)
                 ) {
-                    const builder = new GraphBuilder(graph, `alg_rs_${op.id}`);
+                    const builder = createOptimizationBuilder(
+                        graph,
+                        `AlgCollapseRs_${op.id}`,
+                        `Collapse chained Reshape '${op.id}'`,
+                        `alg_rs_${op.id}`,
+                        this.trackHistory,
+                        historyManager,
+                    );
                     const [newRs] = builder.createOp(
                         "Reshape",
                         [grandIn, shapeSpec],
                         { ...op.attributes },
                         [{ type: outTensor.literalType, shape: toStaticShape(outTensor.shape) }],
                     );
-                    return this.bypassWith(op, outTensor, newRs, graph, capturedIds);
+                    return this.bypassWith(
+                        op,
+                        outTensor,
+                        newRs,
+                        graph,
+                        capturedIds,
+                        historyManager,
+                        builder,
+                    );
                 }
             }
         }

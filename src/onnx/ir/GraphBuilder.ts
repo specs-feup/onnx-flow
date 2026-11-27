@@ -152,6 +152,14 @@ export class GraphBuilder {
     }
 
     /**
+     * Centralized method to replace an operation's ordered input list.
+     * Overridden by TrackedGraphBuilder to record reversible `UpdateNodeInputsAction`s.
+     */
+    public updateOpInputs(op: OperationNode.Class, newInputs: ValueNode[]): void {
+        op.setInputs(newInputs);
+    }
+
+    /**
      * Wires incoming edges from every input value node belonging to `this.graph` into `op`.
      */
     private wireInputEdges(op: OperationNode.Class, inputs: ValueNode[]): void {

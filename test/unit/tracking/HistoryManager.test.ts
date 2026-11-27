@@ -11,8 +11,9 @@ import { getNodeMetadataHistory } from "../../../src/onnx/transformation/trackin
 import { CanonicalizationPass } from "../../../src/onnx/transformation/canonicalization/CanonicalizationPass.js";
 import { LoopLoweringPass } from "../../../src/onnx/transformation/loop-lowering/LoopLoweringPass.js";
 import { ConvBnFoldingPass } from "../../../src/onnx/transformation/optimization/ConvBnFoldingPass.js";
+import { ConstantFoldingPass } from "../../../src/onnx/transformation/optimization/ConstantFoldingPass.js";
 import { IndexingMode } from "../../../src/DecompositionOptions.js";
-import { makeTensorProto } from "../../../src/onnx/utils/index.js";
+import { makeTensorProto, scalarInt64 } from "../../../src/onnx/utils/index.js";
 import { initializeSchemaRegistry } from "../../../src/onnx/schema/index.js";
 
 describe("HistoryManager & TrackedGraphBuilder", () => {
@@ -189,7 +190,7 @@ describe("HistoryManager & TrackedGraphBuilder", () => {
         expect(history.getHistory()).toHaveLength(2);
     });
 
-    it("records ConvBnFolding in Conv's per-node history when HistoryManager is passed", () => {
+    it("records ConvBnFolding in Conv's per-node history and supports full reversible undo", () => {
         const g = Graph.create().init(new OnnxGraph.Builder()).as(OnnxGraph);
         const b = new GraphBuilder(g, "cbn_hist");
         const x = g
@@ -201,6 +202,7 @@ describe("HistoryManager & TrackedGraphBuilder", () => {
             { type: DataType.FLOAT, shape: [1, 1, 3, 3] },
         ]);
         const convOp = g.getOperationNodes().first()!;
+        const origWeightId = w.id;
         const sc = b.createConstant("sc", makeTensorProto(DataType.FLOAT, [1], [1]));
         const bb = b.createConstant("bb", makeTensorProto(DataType.FLOAT, [1], [0]));
         const mn = b.createConstant("mn", makeTensorProto(DataType.FLOAT, [1], [0]));
@@ -218,5 +220,63 @@ describe("HistoryManager & TrackedGraphBuilder", () => {
         expect(convHist[0].passName).toBe("ConvBnFolding");
         expect(convHist[0].sourceOpTypes).toEqual(["Conv", "BatchNormalization"]);
         expect(getNodeMetadataHistory(convOp)).toHaveLength(1);
+        expect(
+            g
+                .getOperationNodes()
+                .toArray()
+                .map((o) => o.type),
+        ).toEqual(["Conv"]);
+
+        // Undo must cleanly restore BatchNormalization and original Conv weights
+        history.undo();
+        expect(
+            g
+                .getOperationNodes()
+                .toArray()
+                .map((o) => o.type)
+                .sort(),
+        ).toEqual(["BatchNormalization", "Conv"]);
+        expect(g.hasNode(origWeightId)).toBe(true);
+        expect(convOp.getInputs()?.map((n) => n.id)).toContain(origWeightId);
+    });
+
+    it("supports opt-in trackHistory on optimization passes (defaulting to false)", () => {
+        const buildConstAdd = (): OnnxGraph.Class => {
+            const g = Graph.create().init(new OnnxGraph.Builder()).as(OnnxGraph);
+            const b = new GraphBuilder(g, "opt_track");
+            const c1 = b.createConstant("c1", scalarInt64(3));
+            const c2 = b.createConstant("c2", scalarInt64(4));
+            const [sum] = b.createOp("Add", [c1, c2], {}, [{ type: DataType.INT64, shape: [] }]);
+            const [out] = b.createOp("Identity", [sum], {}, [{ type: DataType.INT64, shape: [] }]);
+            if (out.is(TensorNode)) out.as(TensorNode).setType("output");
+            return g;
+        };
+
+        // 1. Default (trackHistory = false): folds cleanly without pushing to HistoryManager
+        const gUntracked = buildConstAdd();
+        const hUntracked = new HistoryManager(gUntracked);
+        expect(new ConstantFoldingPass().run(gUntracked, hUntracked)).toBe(true);
+        expect(hUntracked.getHistory()).toHaveLength(0);
+
+        // 2. Opt-in (trackHistory = true): records reversible patch & restores Add on undo()
+        const gTracked = buildConstAdd();
+        const hTracked = new HistoryManager(gTracked);
+        expect(new ConstantFoldingPass(4096, true).run(gTracked, hTracked)).toBe(true);
+        expect(hTracked.getHistory()).toHaveLength(1);
+        expect(
+            gTracked
+                .getOperationNodes()
+                .toArray()
+                .map((o) => o.type),
+        ).toEqual(["Identity"]);
+
+        hTracked.undo();
+        expect(
+            gTracked
+                .getOperationNodes()
+                .toArray()
+                .map((o) => o.type)
+                .sort(),
+        ).toEqual(["Add", "Identity"]);
     });
 });

@@ -127,6 +127,13 @@ export class TrackedGraphBuilder extends GraphBuilder {
         super.removeEdge(edge);
     }
 
+    override updateOpInputs(op: OperationNode.Class, newInputs: ValueNode[]): void {
+        const oldInputIds = (op.getInputs() ?? []).map((n) => n.id);
+        const newInputIds = newInputs.map((n) => n.id);
+        this.actions.push(new UpdateNodeInputsAction(op.id, oldInputIds, newInputIds));
+        super.updateOpInputs(op, newInputs);
+    }
+
     // --- PATCH COMMIT ---
 
     public commitPatch(meta?: PatchMetadata): MutationPatch {
