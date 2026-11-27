@@ -176,7 +176,13 @@ export class PostLoopLoweringPass implements GraphPass {
             }
             tb.replaceAllUsesWith(out, rep);
             tb.removeNode(op);
-            historyManager.pushPatch(tb.commitPatch());
+            historyManager.pushPatch(
+                tb.commitPatch({
+                    passName: this.name,
+                    sourceNodeIds: [op.id],
+                    sourceOpTypes: [op.type],
+                }),
+            );
             changed = true;
         }
 

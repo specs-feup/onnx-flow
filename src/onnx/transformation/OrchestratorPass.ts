@@ -60,7 +60,14 @@ export class OrchestratorPass implements GraphPass {
                     opp.apply(trackedBuilder);
 
                     if (historyManager) {
-                        historyManager.pushPatch(trackedBuilder.commitPatch());
+                        historyManager.pushPatch(
+                            trackedBuilder.commitPatch({
+                                passName: this.name,
+                                recipeName: recipe.name,
+                                sourceNodeIds: [op.id],
+                                sourceOpTypes: [op.type],
+                            }),
+                        );
                     }
 
                     localChanged = true;

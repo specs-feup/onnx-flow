@@ -60,6 +60,7 @@ export * from "./onnx/transformation/TransformationOpportunity.js";
 export * from "./onnx/transformation/TransformationRegistry.js";
 export * from "./onnx/transformation/OrchestratorPass.js";
 export * from "./onnx/transformation/tracking/GraphActions.js";
+export * from "./onnx/transformation/tracking/NodeHistory.js";
 
 // --- 5. Standard Passes & Recipes Catalog (Including Metadata Helpers) ---
 export { default as OnnxGraphTransformer } from "./onnx/transformation/index.js";

@@ -247,7 +247,12 @@ export class CanonicalizationPass implements GraphPass {
                 localChanged = true;
                 globalChanged = true;
 
-                const patch = builder.commitPatch();
+                const patch = builder.commitPatch({
+                    passName: this.name,
+                    recipeName: recipe.name,
+                    sourceNodeIds: [op.id],
+                    sourceOpTypes: [op.type],
+                });
                 for (const action of patch.actions) {
                     if (
                         action instanceof AddNodeAction &&

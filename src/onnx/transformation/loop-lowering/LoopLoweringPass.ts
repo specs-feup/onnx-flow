@@ -1,4 +1,5 @@
 import type OnnxGraph from "../../ir/OnnxGraph.js";
+import OperationNode from "../../ir/OperationNode.js";
 import { BaseGraphPass } from "../GraphPass.js";
 import { LoopFusionMatcher } from "./LoopFusionMatcher.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
@@ -70,6 +71,9 @@ export class LoopLoweringPass extends BaseGraphPass {
             const rootNodeId = nodeIds[nodeIds.length - 1];
 
             if (graph.hasNode(rootNodeId)) {
+                const sourceOpTypes = nodeIds
+                    .map((id) => graph.getNodeById(id)?.tryAs(OperationNode)?.type)
+                    .filter((t): t is string => t !== undefined);
                 const builder = new TrackedGraphBuilder(
                     graph,
                     opp.id,
@@ -80,7 +84,12 @@ export class LoopLoweringPass extends BaseGraphPass {
                 opp.apply(builder);
                 changed = true;
 
-                const patch = builder.commitPatch();
+                const patch = builder.commitPatch({
+                    passName: this.name,
+                    recipeName: opp.recipeName,
+                    sourceNodeIds: nodeIds,
+                    sourceOpTypes,
+                });
                 if (historyManager) {
                     historyManager.pushPatch(patch);
                 }

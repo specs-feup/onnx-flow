@@ -12,6 +12,8 @@ import {
     toStaticShape,
 } from "../../utils/index.js";
 import { BaseGraphPass } from "../GraphPass.js";
+import type { HistoryManager } from "../tracking/HistoryManager.js";
+import { MutationPatch, UpdateNodeInputsAction } from "../tracking/GraphActions.js";
 import {
     asRewritableIntermediate,
     cleanupOrphanConstant,
@@ -31,13 +33,13 @@ import {
 export class ConvBnFoldingPass extends BaseGraphPass {
     public override readonly name = "ConvBnFolding";
 
-    public override run(graph: OnnxGraph.Class): boolean {
-        let changed = this.runOnRegions(graph);
+    public override run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
+        let changed = this.runOnRegions(graph, historyManager);
         const capturedIds = collectCapturedIds(graph);
 
         for (const bnOp of topologicalSortOperationNodes(graph)) {
             if (!graph.hasNode(bnOp.id) || bnOp.type !== "BatchNormalization") continue;
-            if (this.tryFoldConvBn(bnOp, graph, capturedIds)) {
+            if (this.tryFoldConvBn(bnOp, graph, capturedIds, historyManager)) {
                 changed = true;
             }
         }
@@ -49,6 +51,7 @@ export class ConvBnFoldingPass extends BaseGraphPass {
         bnOp: OperationNode.Class,
         graph: OnnxGraph.Class,
         capturedIds: Set<string>,
+        historyManager?: HistoryManager,
     ): boolean {
         // Inference-mode BN only (single output Y, 5 inputs: X, scale, B, mean, var)
         const bnOutputs = bnOp.getOutputs();
@@ -158,6 +161,8 @@ export class ConvBnFoldingPass extends BaseGraphPass {
             }
         }
 
+        const oldConvInputIds = convInputs.map((n) => n.id);
+        const bnOpId = bnOp.id;
         convOp.setInputs([convData, newW, newB]);
         builder.addEdge(newW, convOp, dtype, wShape);
         builder.addEdge(newB, convOp, dtype, [outChannels]);
@@ -192,6 +197,27 @@ export class ConvBnFoldingPass extends BaseGraphPass {
         cleanupOrphanConstant(bnBiasNode, graph, capturedIds);
         cleanupOrphanConstant(meanNode, graph, capturedIds);
         cleanupOrphanConstant(varNode, graph, capturedIds);
+
+        if (historyManager !== undefined) {
+            historyManager.pushPatch(
+                new MutationPatch(
+                    `ConvBnFolding_${convOp.id}_${bnOpId}`,
+                    `Fold BatchNormalization '${bnOpId}' into Conv '${convOp.id}'`,
+                    [
+                        new UpdateNodeInputsAction(convOp.id, oldConvInputIds, [
+                            convData.id,
+                            newW.id,
+                            newB.id,
+                        ]),
+                    ],
+                    {
+                        passName: this.name,
+                        sourceNodeIds: [convOp.id, bnOpId],
+                        sourceOpTypes: ["Conv", "BatchNormalization"],
+                    },
+                ),
+            );
+        }
 
         return true;
     }

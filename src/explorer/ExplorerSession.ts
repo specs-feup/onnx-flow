@@ -9,6 +9,10 @@ import type { DecompositionRecipe } from "../onnx/transformation/Recipe.js";
 import { createDefaultCanonicalizationRecipes } from "../onnx/transformation/RecipeCatalog.js";
 import { LoopFusionMatcher } from "../onnx/transformation/loop-lowering/LoopFusionMatcher.js";
 import type { MutationPatch } from "../onnx/transformation/tracking/GraphActions.js";
+import type {
+    NodeHistoryEntry,
+    SelectiveUndoCheck,
+} from "../onnx/transformation/tracking/NodeHistory.js";
 import { HistoryManager } from "../onnx/transformation/tracking/HistoryManager.js";
 import { TrackedGraphBuilder } from "../onnx/transformation/tracking/TrackedGraphBuilder.js";
 import type { TransformationOpportunity } from "../onnx/transformation/TransformationOpportunity.js";
@@ -104,7 +108,13 @@ export class ExplorerSession {
         );
 
         targetOpp.apply(builder);
-        this.history.pushPatch(builder.commitPatch());
+        this.history.pushPatch(
+            builder.commitPatch({
+                passName: "ExplorerInteractive",
+                recipeName: targetOpp.recipeName,
+                sourceNodeIds: targetOpp.targetNodeId.split(","),
+            }),
+        );
         return true;
     }
 
@@ -114,6 +124,31 @@ export class ExplorerSession {
 
     public redo(): MutationPatch | null {
         return this.history.redo();
+    }
+
+    /** Returns direct history entries for `nodeId`. */
+    public getNodeHistory(nodeId: string): readonly NodeHistoryEntry[] {
+        return this.history.getNodeHistory(nodeId);
+    }
+
+    /** Returns full transitive derivation lineage for `nodeId`. */
+    public getNodeLineage(nodeId: string): readonly NodeHistoryEntry[] {
+        return this.history.getNodeLineage(nodeId);
+    }
+
+    /** Returns node IDs derived from `originalNodeId` (optionally only live nodes). */
+    public getDerivedNodes(originalNodeId: string, liveOnly: boolean = true): string[] {
+        return this.history.getDerivedNodes(originalNodeId, liveOnly);
+    }
+
+    /** Checks whether a specific step can be selectively undone out-of-order. */
+    public canUndoStep(stepIndex: number): SelectiveUndoCheck {
+        return this.history.canUndoStep(stepIndex);
+    }
+
+    /** Selectively undoes a specific step when no subsequent step depends on it. */
+    public undoStep(stepIndex: number): MutationPatch {
+        return this.history.undoStep(stepIndex);
     }
 
     /** Exports the current graph state as a standard ONNX JSON model. */

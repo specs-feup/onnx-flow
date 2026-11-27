@@ -87,7 +87,13 @@ export class LoopUnrollingPass implements GraphPass {
 
             LoopUnrollingPass.unrollStaticLoop(op, tripCount, tb);
             if (hm) {
-                hm.pushPatch((tb as TrackedGraphBuilder).commitPatch());
+                hm.pushPatch(
+                    (tb as TrackedGraphBuilder).commitPatch({
+                        passName: this.name,
+                        sourceNodeIds: [op.id],
+                        sourceOpTypes: [op.type],
+                    }),
+                );
             }
             localChanged = true;
         }

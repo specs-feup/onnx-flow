@@ -63,7 +63,10 @@ export class CacheReadPass implements GraphPass {
                 tb.addEdge(staged, c, staged.literalType, toStaticShape(staged.shape));
             }
 
-            const patch = tb.commitPatch();
+            const patch = tb.commitPatch({
+                passName: this.name,
+                sourceNodeIds: [spec.tensor],
+            });
             if (historyManager) historyManager.pushPatch(patch);
             changed = true;
         }
