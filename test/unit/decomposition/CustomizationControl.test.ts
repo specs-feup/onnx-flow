@@ -16,6 +16,9 @@ import {
 } from "../../../src/onnx/transformation/TargetProfile.js";
 import { resolveOptimizationOptions } from "../../../src/DecompositionOptions.js";
 import type { GraphPass } from "../../../src/onnx/transformation/GraphPass.js";
+import { FixedPointPassGroup, PassManager } from "../../../src/onnx/transformation/PassManager.js";
+import { LowerConvRecipe } from "../../../src/onnx/transformation/loop-lowering/recipes/LowerConvRecipe.js";
+import { CliParser } from "../../../src/cli/CliOptions.js";
 import { makeTensorProto } from "../../../src/onnx/utils/index.js";
 import {
     compareOrtOutputs,
@@ -259,5 +262,170 @@ describe("Customization Control: TargetProfile, OptimizationOptions, PassManager
         expect(runReport.passes.length).toBe(updatedNames.length);
         expect(runReport.totalDurationMs).toBeGreaterThanOrEqual(0);
         expect(runReport.passes.some((p) => p.name === "Canonicalization" && p.changed)).toBe(true);
+    });
+
+    it("enforces dtype-aware TargetProfile constraints via nativeOpDataTypes and custom isNativeOp", () => {
+        const int8MatMulProfile: TargetProfile = {
+            name: "int8-npu",
+            description: "NPU with native INT8 MatMul and FP32/INT8 Add",
+            nativePrimitives: new Set(["MatMul", "Add"]),
+            nativeTensorOps: new Set(["MatMul"]),
+            nativeOpDataTypes: {
+                MatMul: new Set([DataType.INT8]),
+            },
+        };
+
+        const buildMatMul = (dtype: DataType, prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const a = b.createTensor("A", dtype, [2, 2], "input");
+            const c = b.createTensor("B", dtype, [2, 2], "input");
+            const [y] = b.createOp("MatMul", [a, c], {}, [{ type: dtype, shape: [2, 2] }]);
+            if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+            return g;
+        };
+
+        // INT8 MatMul stays native (no Loop emitted)
+        const int8Graph = buildMatMul(DataType.INT8, "mm_i8");
+        new OnnxGraphTransformer({
+            targetProfile: int8MatMulProfile,
+            canonicalize: false,
+            loopLowering: true,
+            optimize: false,
+        }).apply(int8Graph);
+        expect(collectAllOpTypes(int8Graph).has("MatMul")).toBe(true);
+        expect(collectAllOpTypes(int8Graph).has("Loop")).toBe(false);
+
+        // FP32 MatMul is NOT in nativeOpDataTypes -> lowered to Loop
+        const fp32Graph = buildMatMul(DataType.FLOAT, "mm_f32");
+        new OnnxGraphTransformer({
+            targetProfile: int8MatMulProfile,
+            canonicalize: false,
+            loopLowering: true,
+            optimize: false,
+        }).apply(fp32Graph);
+        expect(collectAllOpTypes(fp32Graph).has("MatMul")).toBe(false);
+        expect(collectAllOpTypes(fp32Graph).has("Loop")).toBe(true);
+
+        // Custom isNativeOp predicate overrides set membership
+        const customPredProfile: TargetProfile = {
+            name: "pred-npu",
+            description: "Keeps Relu native via isNativeOp",
+            nativePrimitives: new Set(),
+            isNativeOp: (op, phase) => phase === "canonicalization" && op.type === "Relu",
+        };
+        const reluGraph = OnnxGraph.create();
+        const rb = new GraphBuilder(reluGraph, "pred");
+        const x = rb.createTensor("X", DataType.FLOAT, [4], "input");
+        const [r] = rb.createOp("Relu", [x], {}, [{ type: DataType.FLOAT, shape: [4] }]);
+        if (r.is(TensorNode)) r.as(TensorNode).setType("output");
+
+        new OnnxGraphTransformer({
+            targetProfile: customPredProfile,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).apply(reluGraph);
+        expect(collectAllOpTypes(reluGraph).has("Relu")).toBe(true);
+    });
+
+    it("enforces RecipeFilterOptions (exactOnly, disabledRecipes, predicate)", () => {
+        const buildExpReluGraph = (prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const x = b.createTensor("X", DataType.FLOAT, [4], "input");
+            const [r] = b.createOp("Relu", [x], {}, [{ type: DataType.FLOAT, shape: [4] }]);
+            const [e] = b.createOp("Exp", [r], {}, [{ type: DataType.FLOAT, shape: [4] }]);
+            if (e.is(TensorNode)) e.as(TensorNode).setType("output");
+            return g;
+        };
+
+        // exactOnly: Relu (exact) canonicalizes, Exp (approximation) stays un-decomposed
+        const g1 = buildExpReluGraph("rf_exact");
+        new OnnxGraphTransformer({
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+            recipeFilter: { exactOnly: true },
+        }).apply(g1);
+        const ops1 = collectAllOpTypes(g1);
+        expect(ops1.has("Relu")).toBe(false);
+        expect(ops1.has("Exp")).toBe(true);
+
+        // disabledRecipes: LowerRelu disabled keeps Relu, allows Exp
+        const g2 = buildExpReluGraph("rf_dis");
+        new OnnxGraphTransformer({
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+            recipeFilter: { disabledRecipes: ["LowerRelu"] },
+        }).apply(g2);
+        const ops2 = collectAllOpTypes(g2);
+        expect(ops2.has("Relu")).toBe(true);
+        expect(ops2.has("Exp")).toBe(false);
+    });
+
+    it("runs FixedPointPassGroup until convergence inside a PassManager", () => {
+        let runs = 0;
+        const stepPass: GraphPass = {
+            name: "CountdownPass",
+            run: () => {
+                runs++;
+                return runs < 3; // Mutates on iterations 1 & 2, converges on iteration 3
+            },
+        };
+
+        const group = new FixedPointPassGroup("OptFixedPoint", [stepPass], 10);
+        const pm = new PassManager().addPass(group);
+        const g = OnnxGraph.create();
+        const report = pm.runWithReport(g);
+
+        expect(runs).toBe(3);
+        expect(group.getPasses()).toHaveLength(1);
+        expect(report.passes).toHaveLength(1);
+        expect(report.passes[0].name).toBe("OptFixedPoint");
+        expect(report.passes[0].changed).toBe(true);
+    });
+
+    it("parses targetProfile, exactOnly, disableRecipe, and granular optimization flags in CliParser", async () => {
+        const parsed = await CliParser.parse([
+            "model.onnx",
+            "--targetProfile",
+            "vector-dsp",
+            "--exactOnly",
+            "--disableRecipe",
+            "LowerConv1x1ToMatMul",
+            "--no-opt-constant-folding",
+            "--optTrackHistory",
+        ]);
+        const opts = CliParser.toDecompositionOptions(parsed);
+
+        expect(opts.targetProfile).toBe("vector-dsp");
+        // Profile default recurse=true is inherited when --recurse/--no-recurse is not explicitly passed
+        expect(opts.recurse).toBe(true);
+        expect(opts.recipeFilter).toEqual({
+            exactOnly: true,
+            disabledRecipes: ["LowerConv1x1ToMatMul"],
+        });
+        expect(opts.optimize).toEqual({
+            constantFolding: false,
+            trackHistory: true,
+        });
+
+        // Explicit --no-recurse overrides targetProfile default
+        const explicitNoRecurse = await CliParser.parse([
+            "model.onnx",
+            "--targetProfile",
+            "scalar-cgra",
+            "--no-recurse",
+        ]);
+        expect(CliParser.toDecompositionOptions(explicitNoRecurse).recurse).toBe(false);
+    });
+
+    it("declares And, Identity, and Where in LowerConvRecipe.producedOps", () => {
+        const conv = new LowerConvRecipe();
+        expect(conv.producedOps).toContain("And");
+        expect(conv.producedOps).toContain("Identity");
+        expect(conv.producedOps).toContain("Where");
     });
 });

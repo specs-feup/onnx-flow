@@ -37,6 +37,40 @@ function countOpsRecursively(graph: OnnxGraph.Class): number {
 }
 
 /**
+ * Composable `GraphPass` that runs a sub-pipeline of passes repeatedly until a
+ * fixed point is reached (no pass reports a mutation) or `maxIterations` elapses.
+ */
+export class FixedPointPassGroup implements GraphPass {
+    constructor(
+        public readonly name: string,
+        private readonly passes: readonly GraphPass[],
+        private readonly maxIterations: number = 8,
+    ) {}
+
+    /** Returns the child passes belonging to this fixed-point group. */
+    public getPasses(): readonly GraphPass[] {
+        return this.passes;
+    }
+
+    public run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
+        let everChanged = false;
+        for (let i = 0; i < this.maxIterations; i++) {
+            let iterChanged = false;
+            for (const pass of this.passes) {
+                if (pass.run(graph, historyManager)) {
+                    iterChanged = true;
+                    everChanged = true;
+                }
+            }
+            if (!iterChanged) {
+                break;
+            }
+        }
+        return everChanged;
+    }
+}
+
+/**
  * Orchestrates an ordered pipeline of `GraphPass` instances over an `OnnxGraph`,
  * supporting optional fixed-point iteration up to `maxIterations`, fluent pipeline
  * editing (`insertPassBefore`, `insertPassAfter`, `removePass`, `replacePass`),

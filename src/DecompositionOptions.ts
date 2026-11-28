@@ -3,10 +3,53 @@ import type {
     BuiltinTargetProfileName,
     TargetProfile,
 } from "./onnx/transformation/TargetProfile.js";
+import type { BaseRecipe } from "./onnx/transformation/Recipe.js";
+import type OperationNode from "./onnx/ir/OperationNode.js";
 
 export enum IndexingMode {
     Pointer = "pointer",
     Radix = "radix",
+}
+
+/**
+ * High-level recipe selection policy controlling which canonicalization and
+ * loop-lowering recipes are eligible to run during compilation.
+ */
+export interface RecipeFilterOptions {
+    /** When `true`, forbids recipes marked `precision: "approximation"` (only exact recipes run). */
+    exactOnly?: boolean;
+    /** Optional allowlist of recipe names (when non-empty, only listed recipes may run). */
+    allowedRecipes?: readonly string[];
+    /** Optional denylist of recipe names that will never run. */
+    disabledRecipes?: readonly string[];
+    /** Optional custom predicate receiving a candidate recipe and target op (`true` = allowed). */
+    predicate?: (recipe: BaseRecipe, op: OperationNode.Class) => boolean;
+}
+
+/** Evaluates whether `recipe` is permitted to run on `op` under `filter`. */
+export function isRecipeAllowed(
+    recipe: BaseRecipe,
+    op: OperationNode.Class,
+    filter?: RecipeFilterOptions,
+): boolean {
+    if (filter === undefined) return true;
+    if (filter.exactOnly === true && recipe.precision === "approximation") {
+        return false;
+    }
+    if (
+        filter.allowedRecipes !== undefined &&
+        filter.allowedRecipes.length > 0 &&
+        !filter.allowedRecipes.includes(recipe.name)
+    ) {
+        return false;
+    }
+    if (filter.disabledRecipes !== undefined && filter.disabledRecipes.includes(recipe.name)) {
+        return false;
+    }
+    if (filter.predicate !== undefined && !filter.predicate(recipe, op)) {
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -145,6 +188,12 @@ export interface DecompositionOptions {
      * canonicalization/loop-lowering stops at operations natively supported by the target.
      */
     targetProfile?: TargetProfile | BuiltinTargetProfileName;
+
+    /**
+     * Optional recipe selection policy (e.g., `exactOnly: true`, `disabledRecipes`,
+     * `allowedRecipes`, or a custom predicate) applied across canonicalization and loop lowering.
+     */
+    recipeFilter?: RecipeFilterOptions;
 }
 
 /**

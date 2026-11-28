@@ -5,7 +5,12 @@ import ConstantNode from "../../ir/ConstantNode.js";
 import { DataType, type ConcreteValueNode, type KnownShape } from "../../ir/OnnxTypes.js";
 import { OpRegistry } from "../../schema/OpRegistry.js";
 import { OpCategory } from "../../schema/OpSchema.js";
-import type { IndexingMode } from "../../../DecompositionOptions.js";
+import type { IndexingMode, RecipeFilterOptions } from "../../../DecompositionOptions.js";
+import {
+    isOpNativeForCanonicalization,
+    isOpNativeForLoopLowering,
+    type TargetProfile,
+} from "../TargetProfile.js";
 import { readTensorData, toStaticShape } from "../../utils/index.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
@@ -27,6 +32,8 @@ export interface PostLoopLoweringOptions {
     schedule?: ScheduleConfig;
     nativePrimitives?: ReadonlySet<string>;
     nativeTensorOps?: ReadonlySet<string>;
+    targetProfile?: TargetProfile;
+    recipeFilter?: RecipeFilterOptions;
 }
 
 /**
@@ -54,6 +61,12 @@ export class PostLoopLoweringPass implements GraphPass {
                 ...(this.options.nativePrimitives !== undefined
                     ? { nativePrimitives: this.options.nativePrimitives }
                     : {}),
+                ...(this.options.targetProfile !== undefined
+                    ? { targetProfile: this.options.targetProfile }
+                    : {}),
+                ...(this.options.recipeFilter !== undefined
+                    ? { recipeFilter: this.options.recipeFilter }
+                    : {}),
             });
             if (canonPass.run(graph, historyManager)) {
                 changed = true;
@@ -72,6 +85,12 @@ export class PostLoopLoweringPass implements GraphPass {
                         : {}),
                     ...(this.options.nativeTensorOps !== undefined
                         ? { nativeTensorOps: this.options.nativeTensorOps }
+                        : {}),
+                    ...(this.options.targetProfile !== undefined
+                        ? { targetProfile: this.options.targetProfile }
+                        : {}),
+                    ...(this.options.recipeFilter !== undefined
+                        ? { recipeFilter: this.options.recipeFilter }
                         : {}),
                 });
                 if (loopPass.run(graph, historyManager)) {
@@ -118,11 +137,19 @@ export class PostLoopLoweringPass implements GraphPass {
             .toArray()
             .some((op) => {
                 if (POST_LOOP_SCALAR_OPS.has(op.type)) {
-                    if (this.options.nativePrimitives?.has(op.type) === true) return false;
+                    const isNative =
+                        this.options.targetProfile !== undefined
+                            ? isOpNativeForCanonicalization(this.options.targetProfile, op)
+                            : this.options.nativePrimitives?.has(op.type) === true;
+                    if (isNative) return false;
                     return this.isFloatType(op.getInputs()?.[0]?.literalType);
                 }
                 if (POST_LOOP_TENSOR_OPS.has(op.type)) {
-                    if (this.options.nativeTensorOps?.has(op.type) === true) return false;
+                    const isNative =
+                        this.options.targetProfile !== undefined
+                            ? isOpNativeForLoopLowering(this.options.targetProfile, op)
+                            : this.options.nativeTensorOps?.has(op.type) === true;
+                    if (isNative) return false;
                     return this.isFloatType(op.getInputs()?.[0]?.literalType) && this.isNon0DOp(op);
                 }
                 return op.type === "Expand" && !this.isZeroFillExpand(op);

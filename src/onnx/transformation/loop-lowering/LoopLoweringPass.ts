@@ -4,8 +4,9 @@ import { BaseGraphPass } from "../GraphPass.js";
 import { LoopFusionMatcher } from "./LoopFusionMatcher.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
-import { IndexingMode } from "../../../DecompositionOptions.js";
+import { IndexingMode, type RecipeFilterOptions } from "../../../DecompositionOptions.js";
 import type { ScheduleConfig } from "../schedule/Schedule.js";
+import type { TargetProfile } from "../TargetProfile.js";
 import inferShapes, { propagateToRegion } from "../../schema/InferShapes.js";
 import { assignRegionScopeTag, getRegionScopeTag } from "../../utils/index.js";
 
@@ -26,6 +27,10 @@ export interface LoopLoweringPassOptions {
     schedule?: ScheduleConfig;
     /** Operations natively supported on multi-dimensional tensors (skipped unless schedule overrides). */
     nativeTensorOps?: ReadonlySet<string>;
+    /** Full target profile (enables dtype-aware `nativeOpDataTypes` and custom `isNativeOp`). */
+    targetProfile?: TargetProfile;
+    /** Optional recipe policy filter (`exactOnly`, `allowedRecipes`, `disabledRecipes`, `predicate`). */
+    recipeFilter?: RecipeFilterOptions;
 }
 
 /**

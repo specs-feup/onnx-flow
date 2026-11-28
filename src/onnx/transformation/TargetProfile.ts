@@ -1,11 +1,13 @@
 import { IndexingMode, type DecompositionOptions } from "../../DecompositionOptions.js";
+import type OperationNode from "../ir/OperationNode.js";
+import { DataType } from "../ir/OnnxTypes.js";
 
 /** Built-in target hardware profile identifiers supported out of the box. */
 export type BuiltinTargetProfileName = "scalar-cgra" | "vector-dsp";
 
 /**
- * Describes a target hardware architecture's native primitive set and default
- * compilation pipeline configuration.
+ * Describes a target hardware architecture's native primitive set, optional
+ * dtype/predicate constraints, and default compilation pipeline configuration.
  */
 export interface TargetProfile {
     /** Stable identifier for this target profile (e.g., `"scalar-cgra"`, `"vector-dsp"`). */
@@ -17,19 +19,41 @@ export interface TargetProfile {
     /**
      * Operations natively supported by the target backend.
      * When active in `OnnxGraphTransformer`, `CanonicalizationPass` skips decomposing
-     * operations in this set (unless explicitly overridden via `Schedule.useRecipe`).
+     * operations in this set (unless explicitly overridden via `Schedule.useRecipe` or
+     * narrowed by `nativeOpDataTypes` / `isNativeOp`).
      */
     readonly nativePrimitives: ReadonlySet<string>;
 
     /**
      * Optional subset of `nativePrimitives` that the target executes natively on
      * multi-dimensional tensors and therefore should also skip `LoopLoweringPass`
-     * (unless explicitly overridden via `Schedule.useRecipe`).
+     * (unless explicitly overridden via `Schedule.useRecipe` or narrowed by
+     * `nativeOpDataTypes` / `isNativeOp`).
      *
      * When omitted, `LoopLoweringPass` lowers non-0D tensor operations into explicit
      * `Loop`s as usual (e.g., for scalar architectures like `"scalar-cgra"`).
      */
     readonly nativeTensorOps?: ReadonlySet<string>;
+
+    /**
+     * Optional per-operator element dtype constraints narrowing when an op in
+     * `nativePrimitives` or `nativeTensorOps` is treated as natively supported.
+     *
+     * Example: `{ MatMul: new Set([DataType.INT8, DataType.UINT8]) }` keeps INT8/UINT8
+     * `MatMul` native while still lowering FP32 `MatMul`.
+     * Operators not present in this map accept all data types.
+     */
+    readonly nativeOpDataTypes?: Readonly<Record<string, ReadonlySet<DataType>>>;
+
+    /**
+     * Optional custom predicate for arbitrary target-specific native checks
+     * (e.g., mixed precision, static shape bounds, or attribute constraints).
+     * When provided, takes precedence over `nativePrimitives` / `nativeTensorOps` / `nativeOpDataTypes`.
+     */
+    readonly isNativeOp?: (
+        op: OperationNode.Class,
+        phase: "canonicalization" | "loop-lowering",
+    ) => boolean;
 
     /**
      * Optional default compilation options applied when this profile is selected.
@@ -153,6 +177,49 @@ export const BUILTIN_TARGET_PROFILES: Record<BuiltinTargetProfileName, TargetPro
         },
     },
 };
+
+function matchesProfileDtype(profile: TargetProfile, op: OperationNode.Class): boolean {
+    const allowed = profile.nativeOpDataTypes?.[op.type];
+    if (allowed === undefined) return true;
+    const primaryDt =
+        (op.getInputs()?.[0]?.literalType as DataType | undefined) ??
+        (op.getOutputs()[0]?.literalType as DataType | undefined);
+    if (primaryDt === undefined || primaryDt === DataType.UNDEFINED) return false;
+    return allowed.has(primaryDt);
+}
+
+/**
+ * Evaluates whether `op` is natively supported by `profile` at the canonicalization phase
+ * (respecting custom `isNativeOp`, `nativePrimitives`, and `nativeOpDataTypes`).
+ */
+export function isOpNativeForCanonicalization(
+    profile: TargetProfile,
+    op: OperationNode.Class,
+): boolean {
+    if (profile.isNativeOp !== undefined) {
+        return profile.isNativeOp(op, "canonicalization");
+    }
+    if (!profile.nativePrimitives.has(op.type)) return false;
+    return matchesProfileDtype(profile, op);
+}
+
+/**
+ * Evaluates whether `op` is natively supported on multi-dimensional tensors by `profile`
+ * and should skip loop lowering (respecting custom `isNativeOp`, `nativeTensorOps`,
+ * and `nativeOpDataTypes`).
+ */
+export function isOpNativeForLoopLowering(
+    profile: TargetProfile,
+    op: OperationNode.Class,
+): boolean {
+    if (profile.isNativeOp !== undefined) {
+        return profile.isNativeOp(op, "loop-lowering");
+    }
+    if (profile.nativeTensorOps === undefined || !profile.nativeTensorOps.has(op.type)) {
+        return false;
+    }
+    return matchesProfileDtype(profile, op);
+}
 
 /**
  * Resolves a built-in profile name or custom `TargetProfile` object.

@@ -13,6 +13,7 @@ import { HistoryManager } from "./tracking/HistoryManager.js";
 import type {
     DecompositionOptions,
     IndexingMode,
+    RecipeFilterOptions,
     ResolvedOptimizationOptions,
 } from "../../DecompositionOptions.js";
 import {
@@ -80,6 +81,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
     private fuseMultiOutput: boolean;
     private scheduleConfig?: ScheduleConfig | undefined;
     private targetProfile?: TargetProfile | undefined;
+    private recipeFilter?: RecipeFilterOptions | undefined;
 
     constructor(options: Partial<DecompositionOptions> = {}) {
         this.targetProfile = resolveTargetProfile(options.targetProfile);
@@ -107,6 +109,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
         this.fuseMultiOutput =
             merged.fuseMultiOutput ?? defaultDecompositionOptions.fuseMultiOutput ?? false;
         this.scheduleConfig = resolveScheduleConfig(merged.schedule);
+        this.recipeFilter = merged.recipeFilter;
     }
 
     /** Returns the resolved `TargetProfile`, if one was configured. */
@@ -161,8 +164,8 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
         }
 
         const scheduleCfg = this.scheduleConfig;
-        const nativePrimitives = this.targetProfile?.nativePrimitives;
-        const nativeTensorOps = this.targetProfile?.nativeTensorOps;
+        const targetProfile = this.targetProfile;
+        const recipeFilter = this.recipeFilter;
 
         if (scheduleCfg?.cacheReads !== undefined && scheduleCfg.cacheReads.length > 0) {
             pm.addPass(new CacheReadPass(scheduleCfg));
@@ -180,7 +183,8 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                     loopLowering: this.loopLowering,
                     recurse: this.recurse,
                     ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
-                    ...(nativePrimitives !== undefined ? { nativePrimitives } : {}),
+                    ...(targetProfile !== undefined ? { targetProfile } : {}),
+                    ...(recipeFilter !== undefined ? { recipeFilter } : {}),
                 }),
             );
             this.addCleanupOptimizationPasses(pm, false);
@@ -196,7 +200,8 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                         recurse: true,
                         regionOnly: true,
                         ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
-                        ...(nativePrimitives !== undefined ? { nativePrimitives } : {}),
+                        ...(targetProfile !== undefined ? { targetProfile } : {}),
+                        ...(recipeFilter !== undefined ? { recipeFilter } : {}),
                     }),
                 );
                 this.addCleanupOptimizationPasses(pm, false);
@@ -215,7 +220,8 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                     fuseMultiOutput: this.fuseMultiOutput,
                     recurse: this.recurse,
                     ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
-                    ...(nativeTensorOps !== undefined ? { nativeTensorOps } : {}),
+                    ...(targetProfile !== undefined ? { targetProfile } : {}),
+                    ...(recipeFilter !== undefined ? { recipeFilter } : {}),
                 }),
             );
 
@@ -229,8 +235,8 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                         useScanOutputs: this.useScanOutputs,
                         fuseMultiOutput: this.fuseMultiOutput,
                         ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
-                        ...(nativePrimitives !== undefined ? { nativePrimitives } : {}),
-                        ...(nativeTensorOps !== undefined ? { nativeTensorOps } : {}),
+                        ...(targetProfile !== undefined ? { targetProfile } : {}),
+                        ...(recipeFilter !== undefined ? { recipeFilter } : {}),
                     }),
                 );
                 // Infer 0D shapes inside newly emitted Loop bodies, then recursively canonicalize
@@ -243,7 +249,8 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                         regionOnly: true,
                         scalar0DOnly: true,
                         ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
-                        ...(nativePrimitives !== undefined ? { nativePrimitives } : {}),
+                        ...(targetProfile !== undefined ? { targetProfile } : {}),
+                        ...(recipeFilter !== undefined ? { recipeFilter } : {}),
                     }),
                 );
             }

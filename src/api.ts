@@ -55,12 +55,15 @@ export { GraphBuilder, TrackedGraphBuilder, HistoryManager };
 export * from "./onnx/transformation/GraphPass.js";
 export {
     PassManager,
+    FixedPointPassGroup,
     type PassExecutionEntry,
     type PassManagerRunReport,
 } from "./onnx/transformation/PassManager.js";
 export {
     BUILTIN_TARGET_PROFILES,
     resolveTargetProfile,
+    isOpNativeForCanonicalization,
+    isOpNativeForLoopLowering,
     type BuiltinTargetProfileName,
     type TargetProfile,
 } from "./onnx/transformation/TargetProfile.js";

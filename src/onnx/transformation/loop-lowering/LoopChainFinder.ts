@@ -15,7 +15,12 @@ import {
 } from "../schedule/Schedule.js";
 import { OpCategory } from "../../schema/OpSchema.js";
 import { OpRegistry } from "../../schema/OpRegistry.js";
-import type { IndexingMode } from "../../../DecompositionOptions.js";
+import {
+    isRecipeAllowed,
+    type IndexingMode,
+    type RecipeFilterOptions,
+} from "../../../DecompositionOptions.js";
+import { isOpNativeForLoopLowering, type TargetProfile } from "../TargetProfile.js";
 import type { LoopLoweringRecipe } from "./LoopLoweringRecipe.js";
 import { createDefaultLoopLoweringRecipes } from "../RecipeCatalog.js";
 
@@ -44,6 +49,10 @@ export interface LoopFusionOptions {
     schedule?: ScheduleConfig;
     /** Operations natively supported on multi-dimensional tensors (skipped unless schedule overrides). */
     nativeTensorOps?: ReadonlySet<string>;
+    /** Full target profile (enables dtype-aware `nativeOpDataTypes` and custom `isNativeOp`). */
+    targetProfile?: TargetProfile;
+    /** Optional recipe policy filter (`exactOnly`, `allowedRecipes`, `disabledRecipes`, `predicate`). */
+    recipeFilter?: RecipeFilterOptions;
 }
 
 export interface LoopBounds {
@@ -137,14 +146,24 @@ export class LoopChainFinder {
         if (stopPhase === "none" || stopPhase === "canonicalization") {
             return undefined;
         }
+        const recipeFilter = this.options.recipeFilter;
+        const isEligible = (r: LoopLoweringRecipe): boolean =>
+            isRecipeAllowed(r, op, recipeFilter) && r.match(op);
+
         const preferred = lookupScheduleMap(this.options.schedule?.recipeOverrides, op);
         if (preferred !== undefined) {
-            const match = this.recipes.find((r) => r.name === preferred && r.match(op));
+            const match = this.recipes.find((r) => r.name === preferred && isEligible(r));
             if (match !== undefined) return match;
-        } else if (this.options.nativeTensorOps?.has(op.type) === true) {
-            return undefined;
+        } else {
+            const isNative =
+                this.options.targetProfile !== undefined
+                    ? isOpNativeForLoopLowering(this.options.targetProfile, op)
+                    : this.options.nativeTensorOps?.has(op.type) === true;
+            if (isNative) {
+                return undefined;
+            }
         }
-        return this.recipes.find((recipe) => recipe.match(op));
+        return this.recipes.find((recipe) => isEligible(recipe));
     }
 
     /** Returns true when `op` has a matching loop-lowering recipe under the active schedule. */
