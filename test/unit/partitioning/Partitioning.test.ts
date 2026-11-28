@@ -103,6 +103,7 @@ describe("Graph Partitioning Strategies, PartitionedGraph & GraphPartitioner", (
         );
 
         expect(partitioned.head.hasNode(c.id)).toBe(true);
+        expect(partitioned.head.getEdge(c.id, addOp.id)).toBeDefined();
         expect(partitioned.getPartition("head")!.inputs).toContain("X");
         expect(partitioned.tail.hasNode(subOut.id)).toBe(true);
         expect(partitioned.getPartition("tail")!.inputs).toContain("X");
@@ -233,12 +234,14 @@ describe("Graph Partitioning Strategies, PartitionedGraph & GraphPartitioner", (
         expect(clonedLoop.regions).toHaveLength(1);
         const clonedRegion = clonedLoop.regions[0];
         expect(clonedRegion.getNodes().filterIs(RegionArgumentNode).length).toBe(1);
-        expect(
-            clonedRegion
-                .getOperationNodes()
-                .toArray()
-                .some((o) => o.type === "Add"),
-        ).toBe(true);
+        const clonedAdd = clonedRegion
+            .getOperationNodes()
+            .toArray()
+            .find((o) => o.type === "Add");
+        expect(clonedAdd).toBeDefined();
+        expect(clonedRegion.getEdge("captured_arg", clonedAdd!.id)).toBeDefined();
+        expect(partitioned.head.getEdge(maxTrip.id, clonedLoop.id)).toBeDefined();
+        expect(partitioned.head.getEdge(cond.id, clonedLoop.id)).toBeDefined();
         expect(partitioned.tail.hasNode(finalOut.id)).toBe(true);
     });
 });
