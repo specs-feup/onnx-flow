@@ -1,11 +1,16 @@
-import fs from "fs";
 import { onnx2json } from "./io/OnnxToJson.js";
 import { createGraph } from "./io/OnnxGraphLoader.js";
 import { convertFlowGraphToOnnxJson, prepareGraphForExport } from "./io/OnnxGraphExporter.js";
-import { json2onnx } from "./io/JsonToOnnx.js";
+import { encodeRawOnnxToBuffer, json2onnx } from "./io/JsonToOnnx.js";
+import {
+    exportGraphToOnnx,
+    exportGraphToOnnxBuffer,
+    loadOnnxFile,
+    type OnnxExportOptions,
+} from "./io/OnnxModelIO.js";
 import { GraphBuilder } from "./onnx/ir/GraphBuilder.js";
 import inferShapes, { inferNodeShape, propagateToRegion } from "./onnx/schema/InferShapes.js";
-import { topologicalSortOperationNodes, safeWriteJson } from "./onnx/utils/index.js";
+import { topologicalSortOperationNodes } from "./onnx/utils/index.js";
 import { initializeSchemaRegistry } from "./onnx/schema/index.js";
 import { OpRegistry } from "./onnx/schema/OpRegistry.js";
 import type { DecompositionRecipe } from "./onnx/transformation/Recipe.js";
@@ -24,8 +29,21 @@ export * from "./onnx/ir/OnnxTypes.js";
 export * from "./DecompositionOptions.js";
 
 // --- 2. Frontend, Backend & Formatters ---
-export { onnx2json, createGraph, json2onnx, convertFlowGraphToOnnxJson, prepareGraphForExport };
+export {
+    onnx2json,
+    createGraph,
+    json2onnx,
+    encodeRawOnnxToBuffer,
+    convertFlowGraphToOnnxJson,
+    prepareGraphForExport,
+    loadOnnxFile,
+    exportGraphToOnnxBuffer,
+    exportGraphToOnnx,
+    type OnnxExportOptions,
+};
+export { default as BaseOnnxDotFormatter } from "./onnx/dot/BaseOnnxDotFormatter.js";
 export { default as OnnxDotFormatter } from "./onnx/dot/OnnxDotFormatter.js";
+export { default as CgraDotFormatter } from "./onnx/dot/CgraDotFormatter.js";
 
 // --- 3. Schema, Shape Inference, Validation & Utilities ---
 export { initializeSchemaRegistry, OpRegistry, inferShapes, inferNodeShape, propagateToRegion };
@@ -179,23 +197,8 @@ export async function transformModel(
     outputPath: string,
     recipesToApply: DecompositionRecipe[],
 ): Promise<number> {
-    initializeSchemaRegistry();
-
-    const raw = await onnx2json(inputPath);
-    const graph = createGraph(raw);
-
+    const graph = await loadOnnxFile(inputPath);
     const count = applyRecipes(graph, recipesToApply);
-
-    const tempJson = `${outputPath}.tmp.json`;
-    try {
-        const onnxJson = convertFlowGraphToOnnxJson(graph);
-        safeWriteJson(tempJson, onnxJson);
-        await json2onnx(tempJson, outputPath);
-    } finally {
-        if (fs.existsSync(tempJson)) {
-            fs.unlinkSync(tempJson);
-        }
-    }
-
+    await exportGraphToOnnx(graph, outputPath);
     return count;
 }

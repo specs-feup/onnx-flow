@@ -19,7 +19,11 @@ import type { GraphPass } from "../../../src/onnx/transformation/GraphPass.js";
 import { FixedPointPassGroup, PassManager } from "../../../src/onnx/transformation/PassManager.js";
 import { LowerConvRecipe } from "../../../src/onnx/transformation/loop-lowering/recipes/LowerConvRecipe.js";
 import { CliParser } from "../../../src/cli/CliOptions.js";
-import { makeTensorProto } from "../../../src/onnx/utils/index.js";
+import { collectGraphMetrics, makeTensorProto } from "../../../src/onnx/utils/index.js";
+import {
+    exportGraphToOnnx as apiExportGraphToOnnx,
+    loadOnnxFile,
+} from "../../../src/io/OnnxModelIO.js";
 import {
     compareOrtOutputs,
     ensureProtoExists,
@@ -427,5 +431,30 @@ describe("Customization Control: TargetProfile, OptimizationOptions, PassManager
         expect(conv.producedOps).toContain("And");
         expect(conv.producedOps).toContain("Identity");
         expect(conv.producedOps).toContain("Where");
+    });
+
+    it("roundtrips graphs via exportGraphToOnnx / loadOnnxFile and computes collectGraphMetrics", async () => {
+        const g = buildSoftmaxGraph();
+        new OnnxGraphTransformer({ targetProfile: "vector-dsp" }).apply(g);
+
+        const metrics = collectGraphMetrics(g);
+        expect(metrics.totalOps).toBeGreaterThan(0);
+        expect(metrics.loopCount).toBeGreaterThan(0);
+        expect(metrics.maxLoopDepth).toBeGreaterThanOrEqual(1);
+        expect(metrics.opCountsByType["Loop"]).toBe(metrics.loopCount);
+
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "onnx-flow-io-"));
+        try {
+            const outPath = path.join(tmpDir, "nested", "softmax_dsp.onnx");
+            await apiExportGraphToOnnx(g, outPath);
+            expect(fs.existsSync(outPath)).toBe(true);
+
+            const reloaded = await loadOnnxFile(outPath);
+            const reloadedMetrics = collectGraphMetrics(reloaded);
+            expect(reloadedMetrics.loopCount).toBe(metrics.loopCount);
+            expect(reloadedMetrics.totalOps).toBe(metrics.totalOps);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });
