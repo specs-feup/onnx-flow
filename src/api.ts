@@ -53,7 +53,17 @@ export {
 // --- 4. Transformation Infrastructure & Tracking ---
 export { GraphBuilder, TrackedGraphBuilder, HistoryManager };
 export * from "./onnx/transformation/GraphPass.js";
-export { PassManager } from "./onnx/transformation/PassManager.js";
+export {
+    PassManager,
+    type PassExecutionEntry,
+    type PassManagerRunReport,
+} from "./onnx/transformation/PassManager.js";
+export {
+    BUILTIN_TARGET_PROFILES,
+    resolveTargetProfile,
+    type BuiltinTargetProfileName,
+    type TargetProfile,
+} from "./onnx/transformation/TargetProfile.js";
 export * from "./onnx/transformation/Recipe.js";
 export { BaseCanonicalizationRecipe } from "./onnx/transformation/canonicalization/BaseCanonicalizationRecipe.js";
 export * from "./onnx/transformation/TransformationOpportunity.js";
@@ -63,7 +73,10 @@ export * from "./onnx/transformation/tracking/GraphActions.js";
 export * from "./onnx/transformation/tracking/NodeHistory.js";
 
 // --- 5. Standard Passes & Recipes Catalog (Including Metadata Helpers) ---
-export { default as OnnxGraphTransformer } from "./onnx/transformation/index.js";
+export {
+    default as OnnxGraphTransformer,
+    type TransformationReport,
+} from "./onnx/transformation/index.js";
 export { CanonicalizationPass } from "./onnx/transformation/canonicalization/CanonicalizationPass.js";
 export { InferShapesPass } from "./onnx/transformation/InferShapesPass.js";
 export { PostLoopLoweringPass } from "./onnx/transformation/loop-lowering/PostLoopLoweringPass.js";

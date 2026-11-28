@@ -44,6 +44,8 @@ export class CanonicalizationPass implements GraphPass {
             regionOnly?: boolean;
             scalar0DOnly?: boolean;
             schedule?: ScheduleConfig;
+            /** Operations natively supported by the target hardware (skipped unless schedule overrides). */
+            nativePrimitives?: ReadonlySet<string>;
         } = {},
     ) {
         const recipes = customRecipes ?? createDefaultCanonicalizationRecipes();
@@ -141,6 +143,9 @@ export class CanonicalizationPass implements GraphPass {
                     ? { scalar0DOnly: this.options.scalar0DOnly }
                     : {}),
                 ...(this.options.schedule !== undefined ? { schedule: this.options.schedule } : {}),
+                ...(this.options.nativePrimitives !== undefined
+                    ? { nativePrimitives: this.options.nativePrimitives }
+                    : {}),
             });
             for (const op of graph.getOperationNodes()) {
                 for (const region of op.regions) {
@@ -205,6 +210,12 @@ export class CanonicalizationPass implements GraphPass {
                     preferredRecipe !== undefined &&
                     this.options.loopLowering !== undefined &&
                     LOOP_LOWERING_RECIPE_NAMES.has(preferredRecipe)
+                ) {
+                    continue;
+                }
+                if (
+                    preferredRecipe === undefined &&
+                    this.options.nativePrimitives?.has(op.type) === true
                 ) {
                     continue;
                 }

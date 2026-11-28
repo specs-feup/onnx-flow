@@ -42,6 +42,8 @@ export interface LoopFusionOptions {
     /** When true, skips 0D scalar compute ops and 1D integer shape/index plumbing ops. */
     inRegion?: boolean;
     schedule?: ScheduleConfig;
+    /** Operations natively supported on multi-dimensional tensors (skipped unless schedule overrides). */
+    nativeTensorOps?: ReadonlySet<string>;
 }
 
 export interface LoopBounds {
@@ -139,6 +141,8 @@ export class LoopChainFinder {
         if (preferred !== undefined) {
             const match = this.recipes.find((r) => r.name === preferred && r.match(op));
             if (match !== undefined) return match;
+        } else if (this.options.nativeTensorOps?.has(op.type) === true) {
+            return undefined;
         }
         return this.recipes.find((recipe) => recipe.match(op));
     }

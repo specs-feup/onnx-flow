@@ -11,7 +11,11 @@ import { convertFlowGraphToOnnxJson } from "./io/OnnxGraphExporter.js";
 import OnnxDotFormatter from "./onnx/dot/OnnxDotFormatter.js";
 import CgraDotFormatter from "./onnx/dot/CgraDotFormatter.js";
 import { BASE_TEN, safeWriteJson } from "./onnx/utils/index.js";
-import type { DecompositionOptions, IndexingMode } from "./DecompositionOptions.js";
+import type {
+    DecompositionOptions,
+    IndexingMode,
+    OptimizationOptions,
+} from "./DecompositionOptions.js";
 import { defaultDecompositionOptions } from "./DecompositionOptions.js";
 import {
     AncestorSplitStrategy,
@@ -97,7 +101,7 @@ export function loadGraph(
     recurse: boolean = defaultDecompositionOptions.recurse,
     coalesce: boolean = defaultDecompositionOptions.coalesce,
     loopLowering: boolean = defaultDecompositionOptions.loopLowering,
-    optimize: boolean = defaultDecompositionOptions.optimize,
+    optimize: boolean | OptimizationOptions = defaultDecompositionOptions.optimize,
     decomposeForCgra: boolean = defaultDecompositionOptions.decomposeForCgra,
     indexingMode: IndexingMode = defaultDecompositionOptions.indexingMode,
     validate: boolean = true,

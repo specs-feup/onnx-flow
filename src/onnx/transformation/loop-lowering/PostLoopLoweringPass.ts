@@ -25,6 +25,8 @@ export interface PostLoopLoweringOptions {
     useScanOutputs: boolean;
     fuseMultiOutput: boolean;
     schedule?: ScheduleConfig;
+    nativePrimitives?: ReadonlySet<string>;
+    nativeTensorOps?: ReadonlySet<string>;
 }
 
 /**
@@ -49,6 +51,9 @@ export class PostLoopLoweringPass implements GraphPass {
                 loopLowering: this.options.loopLowering,
                 recurse: false,
                 ...(this.options.schedule !== undefined ? { schedule: this.options.schedule } : {}),
+                ...(this.options.nativePrimitives !== undefined
+                    ? { nativePrimitives: this.options.nativePrimitives }
+                    : {}),
             });
             if (canonPass.run(graph, historyManager)) {
                 changed = true;
@@ -64,6 +69,9 @@ export class PostLoopLoweringPass implements GraphPass {
                     fuseMultiOutput: this.options.fuseMultiOutput,
                     ...(this.options.schedule !== undefined
                         ? { schedule: this.options.schedule }
+                        : {}),
+                    ...(this.options.nativeTensorOps !== undefined
+                        ? { nativeTensorOps: this.options.nativeTensorOps }
                         : {}),
                 });
                 if (loopPass.run(graph, historyManager)) {
@@ -110,9 +118,11 @@ export class PostLoopLoweringPass implements GraphPass {
             .toArray()
             .some((op) => {
                 if (POST_LOOP_SCALAR_OPS.has(op.type)) {
+                    if (this.options.nativePrimitives?.has(op.type) === true) return false;
                     return this.isFloatType(op.getInputs()?.[0]?.literalType);
                 }
                 if (POST_LOOP_TENSOR_OPS.has(op.type)) {
+                    if (this.options.nativeTensorOps?.has(op.type) === true) return false;
                     return this.isFloatType(op.getInputs()?.[0]?.literalType) && this.isNon0DOp(op);
                 }
                 return op.type === "Expand" && !this.isZeroFillExpand(op);

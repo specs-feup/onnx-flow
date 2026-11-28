@@ -24,6 +24,8 @@ export interface LoopLoweringPassOptions {
     /** Maximum region nesting depth for recursive loop lowering (default: 8). */
     maxDepth?: number;
     schedule?: ScheduleConfig;
+    /** Operations natively supported on multi-dimensional tensors (skipped unless schedule overrides). */
+    nativeTensorOps?: ReadonlySet<string>;
 }
 
 /**

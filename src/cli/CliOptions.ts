@@ -211,7 +211,7 @@ export class CliParser {
                 alias: "opt",
                 describe: "Run optimization passes (DeadCodeElimination, ShapeOptimization, etc.)",
                 type: "boolean",
-                default: defaultDecompositionOptions.optimize,
+                default: Boolean(defaultDecompositionOptions.optimize),
             })
             .option("indexingMode", {
                 alias: "im",
