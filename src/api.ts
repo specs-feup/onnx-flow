@@ -42,7 +42,10 @@ export {
     type OnnxExportOptions,
 };
 export { default as BaseOnnxDotFormatter } from "./onnx/dot/BaseOnnxDotFormatter.js";
-export { default as OnnxDotFormatter } from "./onnx/dot/OnnxDotFormatter.js";
+export {
+    default as OnnxDotFormatter,
+    type OnnxDotFormatterOptions,
+} from "./onnx/dot/OnnxDotFormatter.js";
 export { default as CgraDotFormatter } from "./onnx/dot/CgraDotFormatter.js";
 
 // --- 3. Schema, Shape Inference, Validation & Utilities ---
