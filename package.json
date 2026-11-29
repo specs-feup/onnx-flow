@@ -1,6 +1,6 @@
 {
     "name": "@specs-feup/onnx-flow",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "engines": {
         "node": ">=20"
     },
@@ -25,6 +25,7 @@
     "main": "./out/src/index.js",
     "files": [
         "out/src/",
+        "out/examples/",
         "src/onnx/onnx.proto",
         "package.json",
         "README.md",

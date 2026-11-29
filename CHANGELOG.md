@@ -4,6 +4,11 @@ All notable changes to `@specs-feup/onnx-flow` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-11-29
+
+### Fixed
+- Included compiled `out/examples/` in the published npm package `files` list so `OnnxGraphTransformer`'s `TransformForCgra` import resolves cleanly when installed from npm.
+
 ## [1.1.0] - 2026-11-28
 
 ### Added
