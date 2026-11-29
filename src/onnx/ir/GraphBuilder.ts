@@ -262,9 +262,9 @@ export class GraphBuilder {
 
                 if (i in outputs) {
                     const edge = this.graph.getEdge(op.id, outputs[i].id);
-                    if (edge) {
-                        this.removeEdge(edge);
-                        this.addEdge(op, outputs[i], outputs[i].literalType, outputs[i].shape);
+                    if (edge !== undefined) {
+                        edge.setLiteralType(outputs[i].literalType);
+                        edge.setShape(outputs[i].shape);
                     }
                 }
             }

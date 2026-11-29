@@ -1,28 +1,34 @@
 {
     "name": "@specs-feup/onnx-flow",
-    "version": "1.0.7",
+    "version": "1.1.0",
     "engines": {
         "node": ">=20"
     },
     "publishConfig": {
         "access": "public"
     },
-    "description": "Tool to convert an ONNX graph into a data-flow graph (DFG), decomposing its high-level operations into low-level operations and performing a set of optimizations.",
+    "description": "Closed-world ONNX-to-ONNX multi-level compiler for target-aware canonicalization, explicit AGU loop lowering, graph optimization, and partitioning.",
     "bin": {
         "onnx-flow": "./out/src/index.js"
     },
     "keywords": [
         "onnx",
+        "compiler",
+        "ml-compiler",
         "optimization",
         "operation decomposition",
+        "loop-lowering",
+        "canonicalization",
+        "cgra",
         "dfg"
     ],
     "main": "./out/src/index.js",
     "files": [
-        "out/",
+        "out/src/",
         "src/onnx/onnx.proto",
         "package.json",
-        "README.md"
+        "README.md",
+        "CHANGELOG.md"
     ],
     "scripts": {
         "clean": "rimraf out",
@@ -48,7 +54,7 @@
         "testops": "vitest run test/integration/op-equivalence.test.ts",
         "testopts": "vitest run test/integration/compiler-options.test.ts",
         "prepare": "npm run build && husky install",
-        "prepublishOnly": "npm run clean && npm run build && npm run typecheck"
+        "prepublishOnly": "npm run clean && npm run build && npm run typecheck && npm run lint:check && npm run test:unit"
     },
     "author": "José Pedro Ferreira, Bruno Oliveira, Nelson Neto, António Abílio",
     "repository": {
