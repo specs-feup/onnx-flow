@@ -3,15 +3,24 @@ import { BaseGraphPass } from "../GraphPass.js";
 import TensorNode from "../../ir/TensorNode.js";
 import ConstantNode from "../../ir/ConstantNode.js";
 import OperationNode from "../../ir/OperationNode.js";
-import { collectCapturedIds } from "./OptimizationUtils.js";
+import type { HistoryManager } from "../tracking/HistoryManager.js";
+import {
+    collectCapturedIds,
+    commitOptimizationPatch,
+    createOptimizationBuilder,
+} from "./OptimizationUtils.js";
 
 /** Removes unreachable intermediate tensors, orphan constants, and dead operations recursively. */
 export class DeadCodeEliminationPass extends BaseGraphPass {
     public override readonly name = "DeadCodeElimination";
 
-    public override run(graph: OnnxGraph.Class): boolean {
+    constructor(private readonly trackHistory: boolean = false) {
+        super();
+    }
+
+    public override run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
         // First run DCE inside nested regions so dead captures inside regions are pruned before outer DCE
-        let changed = this.runOnRegions(graph);
+        let changed = this.runOnRegions(graph, historyManager);
 
         const capturedIds = collectCapturedIds(graph);
 
@@ -36,7 +45,19 @@ export class DeadCodeEliminationPass extends BaseGraphPass {
                     // (e.g. orphaned tensor; op outputs are removed together with their producer op
                     // so multi-output ops like Loop/Split never lose positional output tensors)
                     if (tn.outgoers.length === 0 && tn.incomers.length === 0) {
-                        tn.remove();
+                        const builder = createOptimizationBuilder(
+                            graph,
+                            `DCE_${tn.id}`,
+                            `Remove dead tensor '${tn.id}'`,
+                            "dce",
+                            this.trackHistory,
+                            historyManager,
+                        );
+                        builder.removeNode(tn);
+                        commitOptimizationPatch(builder, historyManager, {
+                            passName: this.name,
+                            sourceNodeIds: [tn.id],
+                        });
                         removing = true;
                         changed = true;
                     }
@@ -45,7 +66,19 @@ export class DeadCodeEliminationPass extends BaseGraphPass {
 
                 if (node.is(ConstantNode)) {
                     if (node.outgoers.length === 0) {
-                        node.remove();
+                        const builder = createOptimizationBuilder(
+                            graph,
+                            `DCE_${node.id}`,
+                            `Remove orphan constant '${node.id}'`,
+                            "dce",
+                            this.trackHistory,
+                            historyManager,
+                        );
+                        builder.removeNode(node);
+                        commitOptimizationPatch(builder, historyManager, {
+                            passName: this.name,
+                            sourceNodeIds: [node.id],
+                        });
                         removing = true;
                         changed = true;
                     }
@@ -64,10 +97,25 @@ export class DeadCodeEliminationPass extends BaseGraphPass {
                                     out.as(TensorNode).type !== "output")),
                     );
                     if (allOutputsDead) {
-                        op.remove();
+                        const opId = op.id;
+                        const opType = op.type;
+                        const builder = createOptimizationBuilder(
+                            graph,
+                            `DCE_${opId}`,
+                            `Remove dead ${opType} '${opId}'`,
+                            "dce",
+                            this.trackHistory,
+                            historyManager,
+                        );
+                        builder.removeNode(op);
                         for (const out of outputs) {
-                            if (graph.hasNode(out.id)) out.remove();
+                            if (graph.hasNode(out.id)) builder.removeNode(out);
                         }
+                        commitOptimizationPatch(builder, historyManager, {
+                            passName: this.name,
+                            sourceNodeIds: [opId],
+                            sourceOpTypes: [opType],
+                        });
                         removing = true;
                         changed = true;
                     }

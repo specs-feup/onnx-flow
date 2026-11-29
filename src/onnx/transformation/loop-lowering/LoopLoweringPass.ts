@@ -1,10 +1,12 @@
 import type OnnxGraph from "../../ir/OnnxGraph.js";
+import OperationNode from "../../ir/OperationNode.js";
 import { BaseGraphPass } from "../GraphPass.js";
 import { LoopFusionMatcher } from "./LoopFusionMatcher.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
-import { IndexingMode } from "../../../DecompositionOptions.js";
+import { IndexingMode, type RecipeFilterOptions } from "../../../DecompositionOptions.js";
 import type { ScheduleConfig } from "../schedule/Schedule.js";
+import type { TargetProfile } from "../TargetProfile.js";
 import inferShapes, { propagateToRegion } from "../../schema/InferShapes.js";
 import { assignRegionScopeTag, getRegionScopeTag } from "../../utils/index.js";
 
@@ -23,6 +25,12 @@ export interface LoopLoweringPassOptions {
     /** Maximum region nesting depth for recursive loop lowering (default: 8). */
     maxDepth?: number;
     schedule?: ScheduleConfig;
+    /** Operations natively supported on multi-dimensional tensors (skipped unless schedule overrides). */
+    nativeTensorOps?: ReadonlySet<string>;
+    /** Full target profile (enables dtype-aware `nativeOpDataTypes` and custom `isNativeOp`). */
+    targetProfile?: TargetProfile;
+    /** Optional recipe policy filter (`exactOnly`, `allowedRecipes`, `disabledRecipes`, `predicate`). */
+    recipeFilter?: RecipeFilterOptions;
 }
 
 /**
@@ -70,6 +78,9 @@ export class LoopLoweringPass extends BaseGraphPass {
             const rootNodeId = nodeIds[nodeIds.length - 1];
 
             if (graph.hasNode(rootNodeId)) {
+                const sourceOpTypes = nodeIds
+                    .map((id) => graph.getNodeById(id)?.tryAs(OperationNode)?.type)
+                    .filter((t): t is string => t !== undefined);
                 const builder = new TrackedGraphBuilder(
                     graph,
                     opp.id,
@@ -80,7 +91,12 @@ export class LoopLoweringPass extends BaseGraphPass {
                 opp.apply(builder);
                 changed = true;
 
-                const patch = builder.commitPatch();
+                const patch = builder.commitPatch({
+                    passName: this.name,
+                    recipeName: opp.recipeName,
+                    sourceNodeIds: nodeIds,
+                    sourceOpTypes,
+                });
                 if (historyManager) {
                     historyManager.pushPatch(patch);
                 }

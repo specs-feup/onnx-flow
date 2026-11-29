@@ -91,8 +91,11 @@ export function inferNodeShape(node: OperationNode.Class, graph: OnnxGraph.Class
             const tns = inp.as(TensorNode);
             const directEdge = graph.getEdge(inp.id, node.id)?.tryAs(OnnxEdge);
 
-            shape = directEdge?.shape ?? (tns.shape as Shape | undefined) ?? [-1];
-            dtype = directEdge?.literalType ?? tns.literalType;
+            shape = (tns.shape as Shape | undefined) ?? directEdge?.shape ?? [-1];
+            dtype =
+                tns.literalType !== DataType.UNDEFINED
+                    ? tns.literalType
+                    : (directEdge?.literalType ?? DataType.UNDEFINED);
         }
 
         return { shape, dtype, constantValue };
@@ -148,8 +151,16 @@ export function inferNodeShape(node: OperationNode.Class, graph: OnnxGraph.Class
                 !(isUnknownFallback && hasMoreSpecificExisting)
             ) {
                 tn.setShape(res.shape);
+                for (const outEdge of tn.getOutgoers) {
+                    outEdge.setShape(res.shape);
+                }
             }
-            if (res.dtype !== DataType.UNDEFINED) tn.setLiteralType(res.dtype);
+            if (res.dtype !== DataType.UNDEFINED) {
+                tn.setLiteralType(res.dtype);
+                for (const outEdge of tn.getOutgoers) {
+                    outEdge.setLiteralType(res.dtype);
+                }
+            }
         }
     }
 }

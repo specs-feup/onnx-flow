@@ -2,7 +2,11 @@ import type OnnxGraph from "../../ir/OnnxGraph.js";
 import ConstantNode from "../../ir/ConstantNode.js";
 import RegionArgumentNode from "../../ir/RegionArgumentNode.js";
 import TensorNode from "../../ir/TensorNode.js";
+import { GraphBuilder } from "../../ir/GraphBuilder.js";
 import type { ValueNode } from "../../ir/OnnxTypes.js";
+import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
+import type { HistoryManager } from "../tracking/HistoryManager.js";
+import type { PatchMetadata } from "../tracking/GraphActions.js";
 
 /**
  * Collects all node IDs referenced via implicit capture inside nested control-flow
@@ -46,11 +50,15 @@ export function asRewritableIntermediate(
     return tn;
 }
 
-/** Removes an orphaned `ConstantNode` if it has no remaining consumers and is not captured. */
+/**
+ * Removes an orphaned `ConstantNode` if it has no remaining consumers and is not captured.
+ * Routes removal through `builder` when provided so tracked passes stay 100% reversible.
+ */
 export function cleanupOrphanConstant(
     node: ValueNode | undefined,
     graph: OnnxGraph.Class,
     capturedIds: Set<string>,
+    builder?: GraphBuilder,
 ): void {
     if (
         node !== undefined &&
@@ -59,6 +67,42 @@ export function cleanupOrphanConstant(
         node.outgoers.length === 0 &&
         !capturedIds.has(node.id)
     ) {
-        node.remove();
+        if (builder !== undefined) {
+            builder.removeNode(node);
+        } else {
+            node.remove();
+        }
+    }
+}
+
+/**
+ * Returns a `TrackedGraphBuilder` when `trackHistory` is enabled and `historyManager` is
+ * present, otherwise returns a lightweight untracked `GraphBuilder`.
+ */
+export function createOptimizationBuilder(
+    graph: OnnxGraph.Class,
+    opportunityId: string,
+    description: string,
+    scopeTag: string,
+    trackHistory: boolean,
+    historyManager?: HistoryManager,
+): GraphBuilder {
+    if (trackHistory && historyManager !== undefined) {
+        return new TrackedGraphBuilder(graph, opportunityId, description, scopeTag);
+    }
+    return new GraphBuilder(graph, scopeTag);
+}
+
+/**
+ * Commits and pushes a `MutationPatch` if `builder` is a `TrackedGraphBuilder` and
+ * `historyManager` is defined (no-op for untracked builders).
+ */
+export function commitOptimizationPatch(
+    builder: GraphBuilder,
+    historyManager?: HistoryManager,
+    meta?: PatchMetadata,
+): void {
+    if (builder instanceof TrackedGraphBuilder && historyManager !== undefined) {
+        historyManager.pushPatch(builder.commitPatch(meta));
     }
 }

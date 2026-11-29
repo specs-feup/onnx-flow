@@ -273,11 +273,18 @@ export class GraphPartitioner {
         clonedInput: BaseNode.Class,
         clonedOp: OperationNode.Class,
     ): void {
-        if (clonedInput.is(TensorNode)) {
-            const t = clonedInput.as(TensorNode);
+        if (
+            clonedInput.is(TensorNode) ||
+            clonedInput.is(ConstantNode) ||
+            clonedInput.is(RegionArgumentNode)
+        ) {
+            const v = asValueNode(clonedInput);
+            if (targetGraph.getEdge(v.id, clonedOp.id) !== undefined) {
+                return;
+            }
             targetGraph
-                .addEdge(t, clonedOp)
-                .init(new OnnxEdge.Builder(t.literalType, t.shape))
+                .addEdge(v, clonedOp)
+                .init(new OnnxEdge.Builder(v.literalType, v.shape))
                 .as(OnnxEdge);
         }
     }

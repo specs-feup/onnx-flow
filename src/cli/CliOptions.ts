@@ -2,8 +2,17 @@ import fs from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import yargs from "yargs";
-import type { DecompositionOptions, IndexingMode } from "../DecompositionOptions.js";
+import type {
+    DecompositionOptions,
+    IndexingMode,
+    OptimizationOptions,
+    RecipeFilterOptions,
+} from "../DecompositionOptions.js";
 import { defaultDecompositionOptions } from "../DecompositionOptions.js";
+import {
+    BUILTIN_TARGET_PROFILES,
+    type BuiltinTargetProfileName,
+} from "../onnx/transformation/TargetProfile.js";
 
 /**
  * Typed representation of parsed CLI arguments for `onnx-flow`.
@@ -25,6 +34,16 @@ export interface CliArguments {
     canonicalize: boolean;
     loopLowering: boolean;
     optimize: boolean;
+    optConvBnFolding?: boolean;
+    optDce?: boolean;
+    optConstantFolding?: boolean;
+    optAlgebraicSimplification?: boolean;
+    optCse?: boolean;
+    optShapeOptimization?: boolean;
+    optTrackHistory?: boolean;
+    targetProfile?: BuiltinTargetProfileName;
+    exactOnly?: boolean;
+    disableRecipe?: string[];
     indexingMode: IndexingMode;
     tileSize?: number;
     targetOpset?: number;
@@ -96,12 +115,22 @@ export class CliParser {
             .group(["partition"], "Partitioning Options (overrides Transformation Options):")
             .group(
                 [
+                    "targetProfile",
                     "canonicalize",
                     "fuse",
                     "coalesce",
                     "recurse",
                     "loopLowering",
                     "optimize",
+                    "optConvBnFolding",
+                    "optDce",
+                    "optConstantFolding",
+                    "optAlgebraicSimplification",
+                    "optCse",
+                    "optShapeOptimization",
+                    "optTrackHistory",
+                    "exactOnly",
+                    "disableRecipe",
                     "decomposeForCgra",
                     "indexingMode",
                     "tileSize",
@@ -211,7 +240,54 @@ export class CliParser {
                 alias: "opt",
                 describe: "Run optimization passes (DeadCodeElimination, ShapeOptimization, etc.)",
                 type: "boolean",
-                default: defaultDecompositionOptions.optimize,
+                default: Boolean(defaultDecompositionOptions.optimize),
+            })
+            .option("targetProfile", {
+                alias: "tp",
+                describe: "Target hardware primitive profile ('scalar-cgra' or 'vector-dsp')",
+                type: "string",
+                choices: Object.keys(BUILTIN_TARGET_PROFILES) as BuiltinTargetProfileName[],
+            })
+            .option("exactOnly", {
+                describe: "Forbid approximation recipes (only exact decompositions may run)",
+                type: "boolean",
+            })
+            .option("disableRecipe", {
+                describe: "Disable one or more specific recipes by name",
+                type: "string",
+                array: true,
+            })
+            .option("optConvBnFolding", {
+                describe:
+                    "Toggle Conv+BatchNormalization weight folding (use --no-opt-conv-bn-folding to disable)",
+                type: "boolean",
+            })
+            .option("optDce", {
+                describe: "Toggle DeadCodeEliminationPass (use --no-opt-dce to disable)",
+                type: "boolean",
+            })
+            .option("optConstantFolding", {
+                describe: "Toggle ConstantFoldingPass (use --no-opt-constant-folding to disable)",
+                type: "boolean",
+            })
+            .option("optAlgebraicSimplification", {
+                describe:
+                    "Toggle AlgebraicSimplificationPass (use --no-opt-algebraic-simplification to disable)",
+                type: "boolean",
+            })
+            .option("optCse", {
+                describe: "Toggle CommonSubexpressionEliminationPass (use --no-opt-cse to disable)",
+                type: "boolean",
+            })
+            .option("optShapeOptimization", {
+                describe:
+                    "Toggle ShapeOptimizationPass (use --no-opt-shape-optimization to disable)",
+                type: "boolean",
+            })
+            .option("optTrackHistory", {
+                describe:
+                    "Record reversible HistoryManager patches for cleanup optimization passes",
+                type: "boolean",
             })
             .option("indexingMode", {
                 alias: "im",
@@ -292,6 +368,19 @@ export class CliParser {
             throw new Error("The input file path must be a string.");
         }
 
+        const explicitRecurse = rawArgs.some(
+            (a) =>
+                a === "-r" ||
+                a === "--recurse" ||
+                a === "--no-recurse" ||
+                a.startsWith("--recurse="),
+        );
+        const targetProfile = argv.targetProfile as BuiltinTargetProfileName | undefined;
+        const resolvedRecurse =
+            explicitRecurse || targetProfile === undefined
+                ? argv.recurse
+                : (BUILTIN_TARGET_PROFILES[targetProfile].defaultOptions?.recurse ?? argv.recurse);
+
         return {
             inputFilePath,
             format: argv.format,
@@ -304,7 +393,7 @@ export class CliParser {
             interactive: argv.interactive,
             fuse: argv.fuse,
             coalesce: argv.coalesce,
-            recurse: argv.recurse,
+            recurse: resolvedRecurse,
             canonicalize: argv.canonicalize,
             loopLowering: argv.loopLowering,
             optimize: argv.optimize,
@@ -319,6 +408,26 @@ export class CliParser {
             ...(argv.irVersion !== undefined ? { irVersion: argv.irVersion } : {}),
             ...(argv.useScanOutputs !== undefined ? { useScanOutputs: argv.useScanOutputs } : {}),
             ...(argv.partition !== undefined ? { partition: argv.partition } : {}),
+            ...(targetProfile !== undefined ? { targetProfile } : {}),
+            ...(argv.exactOnly !== undefined ? { exactOnly: argv.exactOnly } : {}),
+            ...(argv.disableRecipe !== undefined ? { disableRecipe: argv.disableRecipe } : {}),
+            ...(argv.optConvBnFolding !== undefined
+                ? { optConvBnFolding: argv.optConvBnFolding }
+                : {}),
+            ...(argv.optDce !== undefined ? { optDce: argv.optDce } : {}),
+            ...(argv.optConstantFolding !== undefined
+                ? { optConstantFolding: argv.optConstantFolding }
+                : {}),
+            ...(argv.optAlgebraicSimplification !== undefined
+                ? { optAlgebraicSimplification: argv.optAlgebraicSimplification }
+                : {}),
+            ...(argv.optCse !== undefined ? { optCse: argv.optCse } : {}),
+            ...(argv.optShapeOptimization !== undefined
+                ? { optShapeOptimization: argv.optShapeOptimization }
+                : {}),
+            ...(argv.optTrackHistory !== undefined
+                ? { optTrackHistory: argv.optTrackHistory }
+                : {}),
         };
     }
 
@@ -326,15 +435,66 @@ export class CliParser {
      * Converts parsed CLI arguments into a `DecompositionOptions` object.
      */
     public static toDecompositionOptions(argv: CliArguments): DecompositionOptions {
+        const hasGranularOpt =
+            argv.optConvBnFolding !== undefined ||
+            argv.optDce !== undefined ||
+            argv.optConstantFolding !== undefined ||
+            argv.optAlgebraicSimplification !== undefined ||
+            argv.optCse !== undefined ||
+            argv.optShapeOptimization !== undefined ||
+            argv.optTrackHistory !== undefined;
+
+        let optimize: boolean | OptimizationOptions;
+        if (argv.noOptimize || !argv.optimize) {
+            optimize = false;
+        } else if (hasGranularOpt) {
+            optimize = {
+                ...(argv.optConvBnFolding !== undefined
+                    ? { convBnFolding: argv.optConvBnFolding }
+                    : {}),
+                ...(argv.optDce !== undefined ? { dce: argv.optDce } : {}),
+                ...(argv.optConstantFolding !== undefined
+                    ? { constantFolding: argv.optConstantFolding }
+                    : {}),
+                ...(argv.optAlgebraicSimplification !== undefined
+                    ? { algebraicSimplification: argv.optAlgebraicSimplification }
+                    : {}),
+                ...(argv.optCse !== undefined ? { cse: argv.optCse } : {}),
+                ...(argv.optShapeOptimization !== undefined
+                    ? { shapeOptimization: argv.optShapeOptimization }
+                    : {}),
+                ...(argv.optTrackHistory !== undefined
+                    ? { trackHistory: argv.optTrackHistory }
+                    : {}),
+            };
+        } else {
+            optimize = true;
+        }
+
+        let recipeFilter: RecipeFilterOptions | undefined;
+        if (
+            argv.exactOnly === true ||
+            (argv.disableRecipe !== undefined && argv.disableRecipe.length > 0)
+        ) {
+            recipeFilter = {
+                ...(argv.exactOnly === true ? { exactOnly: true } : {}),
+                ...(argv.disableRecipe !== undefined && argv.disableRecipe.length > 0
+                    ? { disabledRecipes: argv.disableRecipe }
+                    : {}),
+            };
+        }
+
         return {
             canonicalize: argv.canonicalize,
             fuse: argv.fuse,
             recurse: argv.recurse,
             coalesce: argv.coalesce,
-            optimize: argv.optimize,
+            optimize,
             decomposeForCgra: argv.decomposeForCgra,
             loopLowering: argv.loopLowering,
             indexingMode: argv.indexingMode,
+            ...(argv.targetProfile !== undefined ? { targetProfile: argv.targetProfile } : {}),
+            ...(recipeFilter !== undefined ? { recipeFilter } : {}),
             ...(argv.useScanOutputs !== undefined ? { useScanOutputs: argv.useScanOutputs } : {}),
             ...(argv.tileSize !== undefined ? { tileSize: argv.tileSize } : {}),
             ...(argv.targetOpset !== undefined ? { targetOpset: argv.targetOpset } : {}),

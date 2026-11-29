@@ -213,6 +213,63 @@ export function coerceNumericFields(obj: unknown): unknown {
 }
 
 /**
+ * Encodes a JSON-compatible `RawOnnxModel` object directly into a binary `.onnx`
+ * protobuf buffer without writing intermediate JSON files.
+ */
+export async function encodeRawOnnxToBuffer(
+    jsonData: RawOnnxModel,
+    options?: { targetOpset?: number; irVersion?: number },
+): Promise<Uint8Array> {
+    const modelProto = await OnnxProtobufCodec.loadModelProto();
+
+    const defaultOpset = options?.targetOpset ?? DEFAULT_COMPAT_OPSET;
+    const defaultIr =
+        options?.irVersion ??
+        Math.max(DEFAULT_COMPAT_IR_VERSION, getOpsetMinIrVersion(defaultOpset));
+    const defaultFields = {
+        ir_version: defaultIr,
+        opset_import: [{ domain: "", version: defaultOpset }],
+        producer_name: "onnx-flow",
+        producer_version: "0.1.0",
+        model_version: MODEL_VERSION,
+    };
+
+    const rawIr = jsonData.irVersion ?? jsonData.ir_version;
+    const resolvedIr = options?.irVersion ?? (rawIr !== undefined ? Number(rawIr) : defaultIr);
+    const rawOpsets = jsonData.opsetImport ?? jsonData.opset_import;
+    const resolvedOpsets =
+        options?.targetOpset !== undefined
+            ? [{ domain: "", version: options.targetOpset }]
+            : rawOpsets;
+
+    const completeJson: RawOnnxModel = {
+        ...defaultFields,
+        ...jsonData,
+        irVersion: resolvedIr,
+        ...(resolvedOpsets !== undefined ? { opsetImport: resolvedOpsets } : {}),
+        graph: {
+            name: jsonData.graph?.name ?? "default_graph",
+            ...jsonData.graph,
+        },
+    };
+
+    const fixedJson = fixBuffers(completeJson) as RawOnnxModel;
+    if (fixedJson.graph !== undefined) {
+        fixSingleNullReshapeShapesInGraph(fixedJson.graph);
+    }
+
+    const normalizedJson = coerceNumericFields(fixedJson) as Record<string, unknown>;
+
+    const errMsg = modelProto.verify(normalizedJson);
+    if (errMsg !== null) {
+        throw new Error("Validation error: " + errMsg);
+    }
+
+    const message = modelProto.create(normalizedJson);
+    return modelProto.encode(message).finish();
+}
+
+/**
  * Encodes a JSON ONNX model file back into binary `.onnx` protobuf format.
  */
 export async function json2onnx(
@@ -221,8 +278,6 @@ export async function json2onnx(
     options?: { targetOpset?: number; irVersion?: number; verbose?: boolean },
 ): Promise<void> {
     try {
-        const modelProto = await OnnxProtobufCodec.loadModelProto();
-
         if (path.extname(jsonFilePath) !== ".json") {
             throw new Error(
                 "The specified file is not a JSON file. Please provide a valid .json file.",
@@ -231,52 +286,7 @@ export async function json2onnx(
 
         const jsonText = fs.readFileSync(jsonFilePath, "utf-8");
         const jsonData = JSON.parse(jsonText) as RawOnnxModel;
-
-        const defaultOpset = options?.targetOpset ?? DEFAULT_COMPAT_OPSET;
-        const defaultIr =
-            options?.irVersion ??
-            Math.max(DEFAULT_COMPAT_IR_VERSION, getOpsetMinIrVersion(defaultOpset));
-        const defaultFields = {
-            ir_version: defaultIr,
-            opset_import: [{ domain: "", version: defaultOpset }],
-            producer_name: "onnx-flow",
-            producer_version: "0.1.0",
-            model_version: MODEL_VERSION,
-        };
-
-        const rawIr = jsonData.irVersion ?? jsonData.ir_version;
-        const resolvedIr = options?.irVersion ?? (rawIr !== undefined ? Number(rawIr) : defaultIr);
-        const rawOpsets = jsonData.opsetImport ?? jsonData.opset_import;
-        const resolvedOpsets =
-            options?.targetOpset !== undefined
-                ? [{ domain: "", version: options.targetOpset }]
-                : rawOpsets;
-
-        const completeJson: RawOnnxModel = {
-            ...defaultFields,
-            ...jsonData,
-            irVersion: resolvedIr,
-            ...(resolvedOpsets !== undefined ? { opsetImport: resolvedOpsets } : {}),
-            graph: {
-                name: jsonData.graph?.name ?? "default_graph",
-                ...jsonData.graph,
-            },
-        };
-
-        const fixedJson = fixBuffers(completeJson) as RawOnnxModel;
-        if (fixedJson.graph !== undefined) {
-            fixSingleNullReshapeShapesInGraph(fixedJson.graph);
-        }
-
-        const normalizedJson = coerceNumericFields(fixedJson) as Record<string, unknown>;
-
-        const errMsg = modelProto.verify(normalizedJson);
-        if (errMsg !== null) {
-            throw new Error("Validation error: " + errMsg);
-        }
-
-        const message = modelProto.create(normalizedJson);
-        const buffer = modelProto.encode(message).finish();
+        const buffer = await encodeRawOnnxToBuffer(jsonData, options);
 
         fs.writeFileSync(outputOnnxPath, buffer);
         if (options?.verbose === true) {

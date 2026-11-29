@@ -4,7 +4,7 @@ import type OnnxGraph from "../../ir/OnnxGraph.js";
 import type BaseNode from "@specs-feup/flow/graph/BaseNode";
 import OnnxEdge from "../../ir/OnnxEdge.js";
 import type { DataType, KnownShape, ValueNode } from "../../ir/OnnxTypes.js";
-import type { GraphAction, NodeSnapshot } from "./GraphActions.js";
+import type { GraphAction, NodeSnapshot, PatchMetadata } from "./GraphActions.js";
 import {
     AddNodeAction,
     RemoveNodeAction,
@@ -127,10 +127,22 @@ export class TrackedGraphBuilder extends GraphBuilder {
         super.removeEdge(edge);
     }
 
+    override updateOpInputs(op: OperationNode.Class, newInputs: ValueNode[]): void {
+        const oldInputIds = (op.getInputs() ?? []).map((n) => n.id);
+        const newInputIds = newInputs.map((n) => n.id);
+        this.actions.push(new UpdateNodeInputsAction(op.id, oldInputIds, newInputIds));
+        super.updateOpInputs(op, newInputs);
+    }
+
     // --- PATCH COMMIT ---
 
-    public commitPatch(): MutationPatch {
-        const patch = new MutationPatch(this.opportunityId, this.description, [...this.actions]);
+    public commitPatch(meta?: PatchMetadata): MutationPatch {
+        const patch = new MutationPatch(
+            this.opportunityId,
+            this.description,
+            [...this.actions],
+            meta,
+        );
         this.actions = []; // Clear the buffer
         return patch;
     }

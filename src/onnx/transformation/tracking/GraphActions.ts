@@ -237,11 +237,20 @@ export class UpdateNodeInputsAction implements GraphAction {
 // 3. THE MUTATION PATCH
 // ------------------------------------------------------------------
 
+/** Optional compiler provenance metadata attached to a `MutationPatch`. */
+export interface PatchMetadata {
+    readonly passName?: string;
+    readonly recipeName?: string;
+    readonly sourceNodeIds?: readonly string[];
+    readonly sourceOpTypes?: readonly string[];
+}
+
 export class MutationPatch {
     constructor(
         public readonly opportunityId: string,
         public readonly description: string,
         public readonly actions: GraphAction[],
+        public readonly meta?: PatchMetadata,
     ) {}
 
     public apply(graph: OnnxGraph.Class): void {
@@ -256,5 +265,93 @@ export class MutationPatch {
         for (let i = this.actions.length - 1; i >= 0; i--) {
             this.actions[i].revert(graph);
         }
+    }
+
+    /** Returns IDs of all nodes created by this patch. */
+    public getAddedNodeIds(): string[] {
+        const ids: string[] = [];
+        for (const action of this.actions) {
+            if (action instanceof AddNodeAction) {
+                ids.push(action.snapshot.id);
+            }
+        }
+        return ids;
+    }
+
+    /** Returns IDs of all nodes removed by this patch. */
+    public getRemovedNodeIds(): string[] {
+        const ids: string[] = [];
+        for (const action of this.actions) {
+            if (action instanceof RemoveNodeAction) {
+                ids.push(action.snapshot.id);
+            }
+        }
+        return ids;
+    }
+
+    /** Returns IDs of existing nodes whose inputs or incident edges were modified by this patch. */
+    public getModifiedNodeIds(): string[] {
+        const added = new Set(this.getAddedNodeIds());
+        const removed = new Set(this.getRemovedNodeIds());
+        const modified = new Set<string>();
+
+        for (const action of this.actions) {
+            if (action instanceof UpdateNodeInputsAction) {
+                if (!added.has(action.nodeId) && !removed.has(action.nodeId)) {
+                    modified.add(action.nodeId);
+                }
+            } else if (action instanceof AddEdgeAction || action instanceof RemoveEdgeAction) {
+                if (!added.has(action.sourceId) && !removed.has(action.sourceId)) {
+                    modified.add(action.sourceId);
+                }
+                if (!added.has(action.targetId) && !removed.has(action.targetId)) {
+                    modified.add(action.targetId);
+                }
+            }
+        }
+
+        return Array.from(modified);
+    }
+
+    /** Returns the full set of node IDs created, removed, or modified by this patch. */
+    public getTouchedNodeIds(): Set<string> {
+        const touched = new Set<string>();
+        for (const action of this.actions) {
+            if (action instanceof AddNodeAction || action instanceof RemoveNodeAction) {
+                touched.add(action.snapshot.id);
+            } else if (action instanceof UpdateNodeInputsAction) {
+                touched.add(action.nodeId);
+                for (const id of action.oldInputs) touched.add(id);
+                for (const id of action.newInputs) touched.add(id);
+            } else if (action instanceof AddEdgeAction || action instanceof RemoveEdgeAction) {
+                touched.add(action.sourceId);
+                touched.add(action.targetId);
+            }
+        }
+        return touched;
+    }
+
+    /** Resolves predecessor operation node IDs & op types replaced by this patch. */
+    public getResolvedSources(): { sourceNodeIds: string[]; sourceOpTypes: string[] } {
+        const removedOpIds: string[] = [];
+        const removedOpTypes: string[] = [];
+
+        for (const action of this.actions) {
+            if (action instanceof RemoveNodeAction && action.snapshot.kind === "OperationNode") {
+                removedOpIds.push(action.snapshot.id);
+                removedOpTypes.push(action.snapshot.opType);
+            }
+        }
+
+        const sourceNodeIds =
+            this.meta?.sourceNodeIds !== undefined && this.meta.sourceNodeIds.length > 0
+                ? [...this.meta.sourceNodeIds]
+                : removedOpIds;
+        const sourceOpTypes =
+            this.meta?.sourceOpTypes !== undefined && this.meta.sourceOpTypes.length > 0
+                ? [...this.meta.sourceOpTypes]
+                : removedOpTypes;
+
+        return { sourceNodeIds, sourceOpTypes };
     }
 }

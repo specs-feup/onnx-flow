@@ -1,7 +1,6 @@
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import type OperationNode from "../../ir/OperationNode.js";
 import ConstantNode from "../../ir/ConstantNode.js";
-import { GraphBuilder } from "../../ir/GraphBuilder.js";
 import { DataType, type TensorProto } from "../../ir/OnnxTypes.js";
 import {
     getIntAttr,
@@ -13,10 +12,13 @@ import {
     toStaticShape,
 } from "../../utils/index.js";
 import { BaseGraphPass } from "../GraphPass.js";
+import type { HistoryManager } from "../tracking/HistoryManager.js";
 import {
     asRewritableIntermediate,
     cleanupOrphanConstant,
     collectCapturedIds,
+    commitOptimizationPatch,
+    createOptimizationBuilder,
 } from "./OptimizationUtils.js";
 
 const FOLDABLE_DTYPES = new Set<DataType>([
@@ -90,12 +92,15 @@ function broadcastIndex(
 export class ConstantFoldingPass extends BaseGraphPass {
     public override readonly name = "ConstantFolding";
 
-    constructor(private readonly maxElements: number = 4096) {
+    constructor(
+        private readonly maxElements: number = 4096,
+        private readonly trackHistory: boolean = false,
+    ) {
         super();
     }
 
-    public override run(graph: OnnxGraph.Class): boolean {
-        let changed = this.runOnRegions(graph);
+    public override run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
+        let changed = this.runOnRegions(graph, historyManager);
         const capturedIds = collectCapturedIds(graph);
 
         // Single topological pass suffices: folding replaces ops with ConstantNodes
@@ -113,18 +118,32 @@ export class ConstantFoldingPass extends BaseGraphPass {
             if (folded === undefined) continue;
             if (shapeSize(folded.shape) > this.maxElements) continue;
 
+            const opId = op.id;
+            const opType = op.type;
             const inputs = op.getInputs() ?? [];
             const proto: TensorProto = makeTensorProto(folded.dtype, folded.shape, folded.values);
-            const builder = new GraphBuilder(graph, `cf_${op.id}`);
-            const foldedConst = builder.createConstant(`folded_${op.id}`, proto);
+            const builder = createOptimizationBuilder(
+                graph,
+                `ConstantFold_${opId}`,
+                `Fold constant ${opType} '${opId}'`,
+                `cf_${opId}`,
+                this.trackHistory,
+                historyManager,
+            );
+            const foldedConst = builder.createConstant(`folded_${opId}`, proto);
             builder.replaceAllUsesWith(outTensor, foldedConst);
-            op.remove();
+            builder.removeNode(op);
             if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
-                outTensor.remove();
+                builder.removeNode(outTensor);
             }
             for (const inp of inputs) {
-                cleanupOrphanConstant(inp, graph, capturedIds);
+                cleanupOrphanConstant(inp, graph, capturedIds, builder);
             }
+            commitOptimizationPatch(builder, historyManager, {
+                passName: this.name,
+                sourceNodeIds: [opId],
+                sourceOpTypes: [opType],
+            });
             changed = true;
         }
 

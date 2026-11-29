@@ -37,7 +37,11 @@ export class ScheduleLoopTransformsPass implements GraphPass {
                     "schedule_split",
                 );
                 tiler.tileTargetLoop(op, tb);
-                const patch = tb.commitPatch();
+                const patch = tb.commitPatch({
+                    passName: this.name,
+                    sourceNodeIds: [op.id],
+                    sourceOpTypes: [op.type],
+                });
                 if (historyManager) historyManager.pushPatch(patch);
                 changed = true;
             }

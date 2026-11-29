@@ -21,6 +21,8 @@ import {
     type ScheduleConfig,
 } from "../schedule/Schedule.js";
 import { createDefaultCanonicalizationRecipes } from "../RecipeCatalog.js";
+import { isRecipeAllowed, type RecipeFilterOptions } from "../../../DecompositionOptions.js";
+import { isOpNativeForCanonicalization, type TargetProfile } from "../TargetProfile.js";
 
 /**
  * Normalization pass that rewrites high-level ONNX operations into simpler
@@ -44,6 +46,12 @@ export class CanonicalizationPass implements GraphPass {
             regionOnly?: boolean;
             scalar0DOnly?: boolean;
             schedule?: ScheduleConfig;
+            /** Operations natively supported by the target hardware (skipped unless schedule overrides). */
+            nativePrimitives?: ReadonlySet<string>;
+            /** Full target profile (enables dtype-aware `nativeOpDataTypes` and custom `isNativeOp`). */
+            targetProfile?: TargetProfile;
+            /** Optional recipe policy filter (`exactOnly`, `allowedRecipes`, `disabledRecipes`, `predicate`). */
+            recipeFilter?: RecipeFilterOptions;
         } = {},
     ) {
         const recipes = customRecipes ?? createDefaultCanonicalizationRecipes();
@@ -141,6 +149,15 @@ export class CanonicalizationPass implements GraphPass {
                     ? { scalar0DOnly: this.options.scalar0DOnly }
                     : {}),
                 ...(this.options.schedule !== undefined ? { schedule: this.options.schedule } : {}),
+                ...(this.options.nativePrimitives !== undefined
+                    ? { nativePrimitives: this.options.nativePrimitives }
+                    : {}),
+                ...(this.options.targetProfile !== undefined
+                    ? { targetProfile: this.options.targetProfile }
+                    : {}),
+                ...(this.options.recipeFilter !== undefined
+                    ? { recipeFilter: this.options.recipeFilter }
+                    : {}),
             });
             for (const op of graph.getOperationNodes()) {
                 for (const region of op.regions) {
@@ -208,16 +225,29 @@ export class CanonicalizationPass implements GraphPass {
                 ) {
                     continue;
                 }
+                if (preferredRecipe === undefined) {
+                    const isNative =
+                        this.options.targetProfile !== undefined
+                            ? isOpNativeForCanonicalization(this.options.targetProfile, op)
+                            : this.options.nativePrimitives?.has(op.type) === true;
+                    if (isNative) {
+                        continue;
+                    }
+                }
                 if (preferredRecipe === undefined && this.shouldDeferToLoopLowering(op)) continue;
 
                 const candidates = this.registry.get(op.type);
                 if (candidates === undefined) continue;
 
+                const recipeFilter = this.options.recipeFilter;
+                const isEligible = (c: DecompositionRecipe): boolean =>
+                    isRecipeAllowed(c, op, recipeFilter) && c.match(op);
+
                 const recipe =
                     preferredRecipe !== undefined
-                        ? (candidates.find((c) => c.name === preferredRecipe && c.match(op)) ??
-                          candidates.find((c) => c.match(op)))
-                        : candidates.find((candidate) => candidate.match(op));
+                        ? (candidates.find((c) => c.name === preferredRecipe && isEligible(c)) ??
+                          candidates.find((c) => isEligible(c)))
+                        : candidates.find((candidate) => isEligible(candidate));
                 if (recipe === undefined) continue;
 
                 const opportunity = new TransformationOpportunity(
@@ -247,7 +277,12 @@ export class CanonicalizationPass implements GraphPass {
                 localChanged = true;
                 globalChanged = true;
 
-                const patch = builder.commitPatch();
+                const patch = builder.commitPatch({
+                    passName: this.name,
+                    recipeName: recipe.name,
+                    sourceNodeIds: [op.id],
+                    sourceOpTypes: [op.type],
+                });
                 for (const action of patch.actions) {
                     if (
                         action instanceof AddNodeAction &&

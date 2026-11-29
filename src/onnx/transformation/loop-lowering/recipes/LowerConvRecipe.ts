@@ -65,6 +65,9 @@ export class LowerConvRecipe implements LoopLoweringRecipe {
         "Add",
         "Sub",
         "Equal",
+        "And",
+        "Identity",
+        "Where",
     ];
 
     match(op: OperationNode.Class): boolean {

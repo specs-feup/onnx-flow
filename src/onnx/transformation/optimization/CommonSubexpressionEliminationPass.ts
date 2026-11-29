@@ -1,10 +1,15 @@
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import type OperationNode from "../../ir/OperationNode.js";
 import type TensorNode from "../../ir/TensorNode.js";
-import { GraphBuilder } from "../../ir/GraphBuilder.js";
 import { topologicalSortOperationNodes } from "../../utils/index.js";
 import { BaseGraphPass } from "../GraphPass.js";
-import { asRewritableIntermediate, collectCapturedIds } from "./OptimizationUtils.js";
+import type { HistoryManager } from "../tracking/HistoryManager.js";
+import {
+    asRewritableIntermediate,
+    collectCapturedIds,
+    commitOptimizationPatch,
+    createOptimizationBuilder,
+} from "./OptimizationUtils.js";
 
 const NON_PURE_OR_CONTROL_OPS = new Set([
     "Loop",
@@ -40,8 +45,12 @@ function canonicalizeValue(val: unknown): unknown {
 export class CommonSubexpressionEliminationPass extends BaseGraphPass {
     public override readonly name = "CommonSubexpressionElimination";
 
-    public override run(graph: OnnxGraph.Class): boolean {
-        let changed = this.runOnRegions(graph);
+    constructor(private readonly trackHistory: boolean = false) {
+        super();
+    }
+
+    public override run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
+        let changed = this.runOnRegions(graph, historyManager);
         const capturedIds = collectCapturedIds(graph);
 
         // Single topological pass deduplicates whole expression DAGs bottom-up:
@@ -68,12 +77,26 @@ export class CommonSubexpressionEliminationPass extends BaseGraphPass {
                 graph.hasNode(existingOut.id) &&
                 existingOut.literalType === outTensor.literalType
             ) {
-                const builder = new GraphBuilder(graph, `cse_${op.id}`);
+                const opId = op.id;
+                const opType = op.type;
+                const builder = createOptimizationBuilder(
+                    graph,
+                    `CSE_${opId}`,
+                    `Deduplicate ${opType} '${opId}' with '${existingOut.id}'`,
+                    `cse_${opId}`,
+                    this.trackHistory,
+                    historyManager,
+                );
                 builder.replaceAllUsesWith(outTensor, existingOut);
-                op.remove();
+                builder.removeNode(op);
                 if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
-                    outTensor.remove();
+                    builder.removeNode(outTensor);
                 }
+                commitOptimizationPatch(builder, historyManager, {
+                    passName: this.name,
+                    sourceNodeIds: [opId],
+                    sourceOpTypes: [opType],
+                });
                 changed = true;
             } else {
                 seenExprs.set(key, outTensor);

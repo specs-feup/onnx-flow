@@ -67,12 +67,12 @@ namespace OnnxGraph {
 
         getEdge(sourceId: string, targetId: string): OnnxEdge.Class | undefined {
             const source = this.getNodeById(sourceId);
-            const target = this.getNodeById(targetId);
+            if (source === undefined) return undefined;
 
-            return source?.outgoers
+            return source.outgoers
                 .filterIs(OnnxEdge)
                 .toArray()
-                .find((edge) => edge.target === target);
+                .find((edge) => edge.target.id === targetId);
         }
 
         getOnnxEdgeById(edgeId: string): OnnxEdge.Class | undefined {
