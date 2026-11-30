@@ -124,9 +124,13 @@ export class OnnxGraphExporter {
             ),
         );
 
+        const extraOpsetImports = graph
+            .getOpsetImport()
+            .filter((imp) => imp.domain !== "" && imp.domain !== "ai.onnx");
+
         return {
             irVersion: resolvedVersions.irVersion,
-            opsetImport: [{ domain: "", version: effectiveOpset }],
+            opsetImport: [{ domain: "", version: effectiveOpset }, ...extraOpsetImports],
             graph: {
                 name: name ?? "Graph",
                 initializer: modelInitializers,
@@ -243,9 +247,11 @@ export class OnnxGraphExporter {
             ...OnnxGraphExporter.serializeRegions(opNode, bodyCount, effectiveOpset, irVersion),
         );
 
+        const domain = opNode.getMetadata("domain");
         return {
             name: opNode.id,
             opType,
+            ...(typeof domain === "string" && domain !== "" ? { domain } : {}),
             input: inputs,
             output: outputs,
             attribute: baseAttrs,

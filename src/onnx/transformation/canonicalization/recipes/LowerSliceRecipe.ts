@@ -24,7 +24,11 @@ export class LowerSliceRecipe implements DecompositionRecipe {
         const ins = op.getInputs() ?? [];
         if (ins.length < 3) return false;
 
-        // We only lower if starts and ends are statically known constants
+        const X = ins[0];
+        if (!Array.isArray(X.shape) || X.shape.length === 0) return false;
+        const rank = X.shape.length;
+
+        // We only lower if starts, ends, and optional axes/steps are statically known constants
         const readVec = (t: ValueNode) => {
             if (t.is(ConstantNode)) return readConstIntegerVectorFromTensorNode(t.as(ConstantNode));
             if (t.is(TensorNode)) return readConstIntegerVectorFromTensorNode(t.as(TensorNode));
@@ -33,6 +37,20 @@ export class LowerSliceRecipe implements DecompositionRecipe {
         const starts = readVec(ins[1]);
         const ends = readVec(ins[2]);
         if (starts === undefined || ends === undefined) return false;
+
+        const axes =
+            ins.length > 3 ? readVec(ins[3]) : Array.from({ length: starts.length }, (_, i) => i);
+        if (axes === undefined) return false;
+        if (ins.length > 4 && readVec(ins[4]) === undefined) return false;
+
+        // Every sliced axis must have a statically known positive dimension so
+        // start/end clamping (including negative bounds and INT64_MAX) is exact.
+        for (const rawAx of axes) {
+            const ax = rawAx < 0 ? rawAx + rank : rawAx;
+            if (ax < 0 || ax >= rank) return false;
+            const dimVal = X.shape[ax];
+            if (typeof dimVal !== "number" || dimVal <= 0) return false;
+        }
         return true;
     }
 
@@ -41,8 +59,7 @@ export class LowerSliceRecipe implements DecompositionRecipe {
         const X = ins[0];
         const Y = op.getOutputs()[0];
 
-        const inShape = X.shape.map((d) => (typeof d === "number" ? d : 1));
-        const rank = inShape.length;
+        const rank = X.shape.length;
 
         const readVec = (idx: number) => {
             if (!(idx in ins)) return undefined;
@@ -54,18 +71,17 @@ export class LowerSliceRecipe implements DecompositionRecipe {
 
         const starts = readVec(1)!;
         const ends = readVec(2)!;
-        const axes = readVec(3) ?? Array.from({ length: starts.length }, (_, i) => i);
-        const steps = readVec(4) ?? new Array(axes.length).fill(1);
+        const rawAxes = readVec(3) ?? Array.from({ length: starts.length }, (_, i) => i);
+        const steps = readVec(4) ?? new Array<number>(rawAxes.length).fill(1);
 
-        const fullStarts = new Array(rank).fill(0);
-        const fullEnds = inShape.slice();
-        const fullSteps = new Array(rank).fill(1);
+        const slicedSpecs: { ax: number; start: number; end: number; step: number }[] = [];
 
-        for (let i = 0; i < axes.length; i++) {
-            const ax = axes[i];
+        for (let i = 0; i < rawAxes.length; i++) {
+            const rawAx = rawAxes[i];
+            const ax = rawAx < 0 ? rawAx + rank : rawAx;
             if (ax < 0 || ax >= rank) continue;
 
-            const dimVal = inShape[ax];
+            const dimVal = X.shape[ax] as number;
             let s = Number(starts[i]);
             let e = Number(ends[i]);
             const stp = Number(steps[i]);
@@ -81,36 +97,28 @@ export class LowerSliceRecipe implements DecompositionRecipe {
                 e = Math.min(dimVal - 1, Math.max(e, -1));
             }
 
-            fullStarts[ax] = s;
-            fullEnds[ax] = e;
-            fullSteps[ax] = stp;
-        }
-
-        const changingAxes: number[] = [];
-        for (let ax = 0; ax < rank; ax++) {
-            if (!(fullStarts[ax] === 0 && fullEnds[ax] === inShape[ax] && fullSteps[ax] === 1)) {
-                changingAxes.push(ax);
+            if (!(s === 0 && e === dimVal && stp === 1)) {
+                slicedSpecs.push({ ax, start: s, end: e, step: stp });
             }
         }
 
-        if (changingAxes.length === 0) {
+        if (slicedSpecs.length === 0) {
             const id = builder.createOp("Identity", [X])[0];
             builder.replaceAllUsesWith(Y, id);
         } else {
             let curT = X;
-            for (let i = 0; i < changingAxes.length; i++) {
-                const ax = changingAxes[i];
+            for (const { ax, start, end, step } of slicedSpecs) {
                 const cS = builder.createConstant(
                     `Slice_S_${op.id}_${ax}`,
-                    makeTensorProto(DataType.INT64, [], [fullStarts[ax]]),
+                    makeTensorProto(DataType.INT64, [], [start]),
                 );
                 const cE = builder.createConstant(
                     `Slice_E_${op.id}_${ax}`,
-                    makeTensorProto(DataType.INT64, [], [fullEnds[ax]]),
+                    makeTensorProto(DataType.INT64, [], [end]),
                 );
                 const cStep = builder.createConstant(
                     `Slice_Step_${op.id}_${ax}`,
-                    makeTensorProto(DataType.INT64, [], [fullSteps[ax]]),
+                    makeTensorProto(DataType.INT64, [], [step]),
                 );
 
                 const range = builder.createOp("Range", [cS, cE, cStep])[0];

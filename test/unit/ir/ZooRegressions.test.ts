@@ -449,4 +449,163 @@ describe("Model Zoo regression fixes (Loader, Exporter, Dropout, If-branch PostL
         expect(opTypes).not.toContain("Concat");
         expect(opTypes).not.toContain("ScatterElements");
     });
+
+    it("preserves custom node domains and extra opset imports on roundtrip (e.g. com.microsoft)", () => {
+        const raw: RawOnnxModel = {
+            irVersion: 7,
+            opsetImport: [
+                { domain: "", version: 12 },
+                { domain: "com.microsoft", version: 1 },
+            ],
+            graph: {
+                name: "custom_domain_roundtrip",
+                input: [
+                    {
+                        name: "x",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.UINT8,
+                                shape: { dim: [{ dimValue: 1 }, { dimValue: 4 }] },
+                            },
+                        },
+                    },
+                ],
+                output: [
+                    {
+                        name: "y",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.UINT8,
+                                shape: { dim: [{ dimValue: 1 }, { dimValue: 4 }] },
+                            },
+                        },
+                    },
+                ],
+                node: [
+                    {
+                        name: "qadd",
+                        opType: "QLinearAdd",
+                        domain: "com.microsoft",
+                        input: ["x"],
+                        output: ["y"],
+                    },
+                ],
+            },
+        };
+
+        const g = createGraph(raw);
+        const exported = OnnxGraphExporter.exportToOnnxJson(g);
+        expect(
+            exported.opsetImport?.some((i) => i.domain === "com.microsoft" && i.version === 1),
+        ).toBe(true);
+        const expNode = exported.graph!.node!.find((n) => n.opType === "QLinearAdd")!;
+        expect(expNode.domain).toBe("com.microsoft");
+    });
+
+    it("marks Slice outputs dynamic when starts/ends are runtime tensors and handles negative axes", () => {
+        const raw: RawOnnxModel = {
+            irVersion: 7,
+            opsetImport: [{ domain: "", version: 13 }],
+            graph: {
+                name: "slice_dyn_and_neg_axis",
+                input: [
+                    {
+                        name: "x",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: { dim: [{ dimParam: "seq" }, { dimValue: 16 }] },
+                            },
+                        },
+                    },
+                    {
+                        name: "dyn_start",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.INT64,
+                                shape: { dim: [{ dimValue: 1 }] },
+                            },
+                        },
+                    },
+                    {
+                        name: "dyn_end",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.INT64,
+                                shape: { dim: [{ dimValue: 1 }] },
+                            },
+                        },
+                    },
+                ],
+                output: [
+                    {
+                        name: "y_dyn",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: { dim: [{ dimParam: "out_s" }, { dimValue: 16 }] },
+                            },
+                        },
+                    },
+                    {
+                        name: "y_neg",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: { dim: [{ dimParam: "seq" }, { dimValue: 8 }] },
+                            },
+                        },
+                    },
+                ],
+                initializer: [
+                    { name: "ax0", dataType: DataType.INT64, dims: [1], int64Data: [0] },
+                    { name: "s8", dataType: DataType.INT64, dims: [1], int64Data: [8] },
+                    { name: "e16", dataType: DataType.INT64, dims: [1], int64Data: [16] },
+                    { name: "ax_neg1", dataType: DataType.INT64, dims: [1], int64Data: [-1] },
+                ],
+                node: [
+                    {
+                        name: "slice_dyn",
+                        opType: "Slice",
+                        input: ["x", "dyn_start", "dyn_end", "ax0"],
+                        output: ["y_dyn"],
+                    },
+                    {
+                        name: "slice_neg",
+                        opType: "Slice",
+                        input: ["x", "s8", "e16", "ax_neg1"],
+                        output: ["y_neg"],
+                    },
+                ],
+            },
+        };
+
+        const g = createGraph(raw);
+        const yDyn = g
+            .getTensorNodes()
+            .toArray()
+            .find((t) => t.id === "y_dyn")!;
+        expect(yDyn.shape).toEqual([-1, 16]);
+
+        const yNeg = g
+            .getTensorNodes()
+            .toArray()
+            .find((t) => t.id === "y_neg")!;
+        expect(yNeg.shape).toEqual(["seq", 8]);
+
+        // LowerSliceRecipe must lower slice_neg (static axis -1 -> 1) to Gather(axis=1)
+        // while skipping slice_dyn (dynamic bounds on dynamic axis 0).
+        new OnnxGraphTransformer({
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+            recipeFilter: { allowedRecipes: ["LowerSlice"] },
+        }).apply(g);
+
+        const ops = g.getOperationNodes().toArray();
+        expect(ops.some((o) => o.type === "Slice")).toBe(true);
+        const gather = ops.find((o) => o.type === "Gather");
+        expect(gather).toBeDefined();
+        expect(gather!.attributes["axis"]).toBe(1);
+    });
 });

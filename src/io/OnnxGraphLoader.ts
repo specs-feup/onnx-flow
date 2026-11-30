@@ -2,6 +2,7 @@ import Graph from "@specs-feup/flow/graph/Graph";
 import OnnxGraph from "../onnx/ir/OnnxGraph.js";
 import TensorNode from "../onnx/ir/TensorNode.js";
 import ConstantNode from "../onnx/ir/ConstantNode.js";
+import OperationNode from "../onnx/ir/OperationNode.js";
 import RegionArgumentNode from "../onnx/ir/RegionArgumentNode.js";
 import type {
     AttributeMap,
@@ -298,6 +299,16 @@ export class OnnxGraphLoader {
                     undefined,
                     regions,
                 );
+                if (
+                    typeof node.domain === "string" &&
+                    node.domain !== "" &&
+                    node.domain !== "ai.onnx"
+                ) {
+                    graph
+                        .getNodeById(opId)
+                        ?.tryAs(OperationNode)
+                        ?.setMetadata("domain", node.domain);
+                }
 
                 nodesToAdd.delete(nodeIndex);
                 madeProgress = true;

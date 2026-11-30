@@ -3,12 +3,7 @@ import type { GraphBuilder } from "../../../ir/GraphBuilder.js";
 import type { DecompositionRecipe } from "../../Recipe.js";
 import type { ConcreteValueNode, KnownShape } from "../../../ir/OnnxTypes.js";
 import { DataType } from "../../../ir/OnnxTypes.js";
-import {
-    getIntAttr,
-    makeTensorProto,
-    toStaticShape,
-    tryAsConcreteValueNode,
-} from "../../../utils/index.js";
+import { getIntAttr, makeTensorProto, tryAsConcreteValueNode } from "../../../utils/index.js";
 
 export class LowerDequantizeLinearRecipe implements DecompositionRecipe {
     public readonly name = "LowerDequantizeLinear";
@@ -19,7 +14,7 @@ export class LowerDequantizeLinearRecipe implements DecompositionRecipe {
     public readonly precision = "exact" as const;
     public readonly priority = 50;
     public readonly shapeSupport = "dynamic" as const;
-    public readonly producedOps = ["Cast", "Shape", "Unsqueeze", "Expand", "Sub", "Mul"];
+    public readonly producedOps = ["Cast", "Unsqueeze", "Sub", "Mul"];
 
     match(op: OperationNode.Class): boolean {
         if (op.type !== "DequantizeLinear") return false;
@@ -63,19 +58,6 @@ export class LowerDequantizeLinearRecipe implements DecompositionRecipe {
             ? builder.createOp("Cast", [Z], { to: floatT }, expectedZf)[0]
             : builder.createConstant(`DQL_Zzero_${op.id}`, makeTensorProto(floatT, [], [0]));
 
-        const xShapeStatic = toStaticShape(X.shape);
-        let shapeX: ConcreteValueNode;
-        if (xShapeStatic.length > 0 && xShapeStatic.every((d) => d > 0)) {
-            shapeX = builder.createConstant(
-                `DQL_shapeX_${op.id}`,
-                makeTensorProto(DataType.INT64, [xShapeStatic.length], xShapeStatic),
-            );
-        } else {
-            shapeX = builder.createOp("Shape", [Xf], {}, [
-                { type: DataType.INT64, shape: [rank] },
-            ])[0];
-        }
-
         let Sx = Sf;
         let Zx = Zf;
         const sRank = S.shape.length;
@@ -98,18 +80,12 @@ export class LowerDequantizeLinearRecipe implements DecompositionRecipe {
                         .map((_, i) => (i === axisAttr ? (S.shape[0] ?? 1) : 1)),
                 },
             ];
-            const sRanked = builder.createOp("Unsqueeze", [Sf, axesConst], {}, expectedSUnsq)[0];
+            Sx = builder.createOp("Unsqueeze", [Sf, axesConst], {}, expectedSUnsq)[0];
 
-            // Only Unsqueeze Zf if Z was provided. Otherwise, it is a scalar and shouldn't be unsqueezed.
-            const zRanked = Z
-                ? builder.createOp("Unsqueeze", [Zf, axesConst], {}, expectedSUnsq)[0]
-                : Zf;
-
-            Sx = builder.createOp("Expand", [sRanked, shapeX], {}, expectedBroadcast)[0];
-            Zx = builder.createOp("Expand", [zRanked, shapeX], {}, expectedBroadcast)[0];
-        } else {
-            Sx = builder.createOp("Expand", [Sf, shapeX], {}, expectedBroadcast)[0];
-            Zx = builder.createOp("Expand", [Zf, shapeX], {}, expectedBroadcast)[0];
+            // Only Unsqueeze Zf if Z was provided as a 1D per-axis vector.
+            if (Z !== undefined && Z.shape.length === 1 && !(Z.shape[0] === 1)) {
+                Zx = builder.createOp("Unsqueeze", [Zf, axesConst], {}, expectedSUnsq)[0];
+            }
         }
 
         const sub = builder.createOp("Sub", [Xf, Zx], {}, expectedBroadcast)[0];

@@ -111,39 +111,63 @@ export const Slice: OpSchema = {
         const dtype = inputs[0]?.dtype ?? DataType.UNDEFINED;
         if (rank === 0) return [{ shape: [], dtype }];
 
-        const starts = inputs[1]?.constantValue ?? [];
-        const ends = inputs[2]?.constantValue ?? [];
-        let axes = inputs[3]?.constantValue ?? [];
-        const steps = inputs[4]?.constantValue ?? [];
+        const starts = inputs[1]?.constantValue;
+        const ends = inputs[2]?.constantValue;
+        const hasAxesInput = inputs.length > 3;
+        const rawAxes = inputs[3]?.constantValue;
+        const hasStepsInput = inputs.length > 4;
+        const steps = inputs[4]?.constantValue;
 
-        if (!axes.length) {
-            axes = Array.from({ length: starts.length || rank }, (_, i) => i);
+        // If axes are runtime-dynamic, we don't even know which axes are sliced.
+        if (hasAxesInput && rawAxes === undefined) {
+            return [{ shape: new Array<number>(rank).fill(-1), dtype }];
+        }
+
+        const sliceCount = starts?.length ?? ends?.length ?? rawAxes?.length ?? rank;
+        let axes: number[];
+        if (rawAxes !== undefined && rawAxes.length > 0) {
+            axes = rawAxes.map((a) => (a < 0 ? ((a % rank) + rank) % rank : a));
         } else {
-            axes = axes.map((a) => (a < 0 ? ((a % rank) + rank) % rank : a));
+            axes = Array.from({ length: Math.min(sliceCount, rank) }, (_, i) => i);
         }
 
         const out = [...dataShape];
 
+        // If starts, ends, or steps are runtime-dynamic, mark every sliced axis dynamic (-1).
+        if (starts === undefined || ends === undefined || (hasStepsInput && steps === undefined)) {
+            for (const ax of axes) {
+                if (ax >= 0 && ax < rank) out[ax] = -1;
+            }
+            return [{ shape: out, dtype }];
+        }
+
         for (let i = 0; i < axes.length; i++) {
             const ax = axes[i];
-            const len = typeof dataShape[ax] === "number" ? (dataShape[ax] as number) : 0;
-            if (len === 0) {
+            if (ax < 0 || ax >= rank) continue;
+            const rawDim = dataShape[ax];
+            const len = typeof rawDim === "number" ? rawDim : -1;
+            if (len <= 0) {
                 out[ax] = -1;
                 continue;
             }
 
             let s = starts[i] ?? 0;
             let e = ends[i] ?? len;
-            const step = steps[i] ?? 1;
+            const step = steps?.[i] ?? 1;
             if (step === 0) continue;
 
-            const normPos = (pos: number) =>
-                pos < 0 ? Math.max(0, len + pos) : Math.min(len, pos);
+            if (s < 0) s += len;
+            if (e < 0) e += len;
 
-            s = normPos(s);
-            e = normPos(e);
-
-            out[ax] = Math.max(0, Math.ceil((e - s) / step));
+            if (step > 0) {
+                s = Math.max(0, Math.min(len, s));
+                e = Math.max(0, Math.min(len, e));
+                out[ax] = e > s ? Math.ceil((e - s) / step) : 0;
+            } else {
+                s = Math.max(-1, Math.min(len - 1, s));
+                e = Math.max(-1, Math.min(len - 1, e));
+                out[ax] = s > e ? Math.ceil((s - e) / -step) : 0;
+            }
         }
         return [{ shape: out, dtype }];
     },
