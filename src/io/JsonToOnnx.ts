@@ -35,7 +35,22 @@ const TENSOR_FLOAT_ARRAYS = new Set(["floatData", "doubleData"]);
  * back into Node.js `Buffer` instances required by protobufjs encoding.
  */
 function fixBuffers(obj: unknown): unknown {
+    if (ArrayBuffer.isView(obj)) {
+        return Buffer.isBuffer(obj) ? obj : Buffer.from(obj.buffer, obj.byteOffset, obj.byteLength);
+    }
+
     if (Array.isArray(obj)) {
+        if (obj.length > 0) {
+            const firstType = typeof obj[0];
+            if (
+                firstType === "number" ||
+                firstType === "string" ||
+                firstType === "bigint" ||
+                firstType === "boolean"
+            ) {
+                return obj;
+            }
+        }
         return obj.map(fixBuffers);
     }
 
@@ -161,7 +176,7 @@ function toFloat(x: unknown): number {
  * that protobufjs expects as ints/floats, normalizing scalar tensor payloads to arrays.
  */
 export function coerceNumericFields(obj: unknown): unknown {
-    if (obj == null) return obj;
+    if (obj == null || ArrayBuffer.isView(obj)) return obj;
 
     if (Array.isArray(obj)) {
         for (let i = 0; i < obj.length; i++) coerceNumericFields(obj[i]);

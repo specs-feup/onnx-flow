@@ -1,6 +1,8 @@
+import type BaseNode from "@specs-feup/flow/graph/BaseNode";
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import { BaseGraphPass } from "../GraphPass.js";
 import type OperationNode from "../../ir/OperationNode.js";
+import ConstantNode from "../../ir/ConstantNode.js";
 import TensorNode from "../../ir/TensorNode.js";
 import RegionArgumentNode from "../../ir/RegionArgumentNode.js";
 import {
@@ -33,6 +35,7 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         let globalChanged = this.runOnRegions(graph, historyManager);
 
         const capturedIds = collectCapturedIds(graph);
+        const batchMode = !this.trackHistory || historyManager === undefined;
 
         let localChanged = true;
 
@@ -40,12 +43,21 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         while (localChanged) {
             localChanged = false;
             const ops = topologicalSortOperationNodes(graph);
+            const deferredRemovals: BaseNode.Class[] = [];
+            const deferredIds = new Set<string>();
+            const orphanConstCandidates: ConstantNode.Class[] = [];
+            const defRem = batchMode ? deferredRemovals : undefined;
+            const defIds = batchMode ? deferredIds : undefined;
+            const orph = batchMode ? orphanConstCandidates : undefined;
 
             for (const node of ops) {
-                if (!graph.hasNode(node.id)) continue;
+                if (!graph.hasNode(node.id) || deferredIds.has(node.id)) continue;
 
                 // 1. Fold Static Shapes
-                if (node.type === "Shape" && this.foldStaticShape(node, graph, historyManager)) {
+                if (
+                    node.type === "Shape" &&
+                    this.foldStaticShape(node, graph, historyManager, defRem, defIds)
+                ) {
                     localChanged = true;
                     continue; // Node was removed, move to next
                 }
@@ -53,7 +65,7 @@ export class ShapeOptimizationPass extends BaseGraphPass {
                 // 2. Eliminate Degenerate Ops (e.g., Concat of 1)
                 if (
                     node.type === "Concat" &&
-                    this.eliminateDegenerateConcat(node, graph, historyManager)
+                    this.eliminateDegenerateConcat(node, graph, historyManager, defRem, defIds)
                 ) {
                     localChanged = true;
                     continue;
@@ -62,14 +74,29 @@ export class ShapeOptimizationPass extends BaseGraphPass {
                 // 3. Eliminate Redundant Identity & No-op Reshape Ops
                 if (
                     node.type === "Identity" &&
-                    this.eliminateRedundantIdentity(node, graph, capturedIds, historyManager)
+                    this.eliminateRedundantIdentity(
+                        node,
+                        graph,
+                        capturedIds,
+                        historyManager,
+                        defRem,
+                        defIds,
+                    )
                 ) {
                     localChanged = true;
                     continue;
                 }
                 if (
                     node.type === "Reshape" &&
-                    this.eliminateNoOpReshape(node, graph, capturedIds, historyManager)
+                    this.eliminateNoOpReshape(
+                        node,
+                        graph,
+                        capturedIds,
+                        historyManager,
+                        defRem,
+                        defIds,
+                        orph,
+                    )
                 ) {
                     localChanged = true;
                     continue;
@@ -77,7 +104,7 @@ export class ShapeOptimizationPass extends BaseGraphPass {
 
                 // 4. Scalarize 1x1 Math Operations (Legacy Port)
                 if (["Add", "Sub", "Mul", "Div"].includes(node.type)) {
-                    if (this.optimizeScalarMath(node, graph, historyManager)) {
+                    if (this.optimizeScalarMath(node, graph, historyManager, defRem, defIds)) {
                         localChanged = true;
                         continue;
                     }
@@ -85,10 +112,29 @@ export class ShapeOptimizationPass extends BaseGraphPass {
 
                 // 5. MatMul Outer Product Optimization
                 if (node.type === "MatMul") {
-                    if (this.optimizeOuterProductMatMul(node, graph, historyManager)) {
+                    if (
+                        this.optimizeOuterProductMatMul(node, graph, historyManager, defRem, defIds)
+                    ) {
                         localChanged = true;
                         continue;
                     }
+                }
+            }
+
+            if (batchMode && deferredRemovals.length > 0) {
+                const batchBuilder = createOptimizationBuilder(
+                    graph,
+                    "ShapeOpt_batch",
+                    "Remove simplified shape ops",
+                    "opt_shape",
+                    false,
+                );
+                batchBuilder.removeNodes(deferredRemovals);
+                const deadConsts = orphanConstCandidates.filter(
+                    (c) => graph.hasNode(c.id) && c.outgoers.length === 0 && !capturedIds.has(c.id),
+                );
+                if (deadConsts.length > 0) {
+                    batchBuilder.removeNodes(deadConsts);
                 }
             }
             if (localChanged) globalChanged = true;
@@ -104,6 +150,8 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         node: OperationNode.Class,
         graph: OnnxGraph.Class,
         historyManager?: HistoryManager,
+        deferredRemovals?: BaseNode.Class[],
+        deferredIds?: Set<string>,
     ): boolean {
         const inputs = node.getInputs();
         if (!inputs || inputs.length === 0) return false;
@@ -128,13 +176,21 @@ export class ShapeOptimizationPass extends BaseGraphPass {
                 makeTensorProto(DataType.INT64, [shape.length], shape),
             );
 
-            builder.replaceAllUsesWith(node.getOutputs()[0], shapeConst);
-            builder.removeNode(node);
-            commitOptimizationPatch(builder, historyManager, {
-                passName: this.name,
-                sourceNodeIds: [opId],
-                sourceOpTypes: ["Shape"],
-            });
+            const outNode = node.getOutputs()[0];
+            if (deferredRemovals !== undefined) {
+                builder.replaceAllUsesWith(outNode, shapeConst, deferredRemovals);
+                deferredRemovals.push(node);
+                deferredIds?.add(opId);
+                deferredIds?.add(outNode.id);
+            } else {
+                builder.replaceAllUsesWith(outNode, shapeConst);
+                builder.removeNode(node);
+                commitOptimizationPatch(builder, historyManager, {
+                    passName: this.name,
+                    sourceNodeIds: [opId],
+                    sourceOpTypes: ["Shape"],
+                });
+            }
             return true;
         }
         return false;
@@ -147,6 +203,8 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         node: OperationNode.Class,
         graph: OnnxGraph.Class,
         historyManager?: HistoryManager,
+        deferredRemovals?: BaseNode.Class[],
+        deferredIds?: Set<string>,
     ): boolean {
         const inputs = node.getInputs();
         if (inputs && inputs.length === 1) {
@@ -163,13 +221,21 @@ export class ShapeOptimizationPass extends BaseGraphPass {
             // Just pass the single input straight through
             const [identity] = builder.createOp("Identity", [inputs[0]]);
 
-            builder.replaceAllUsesWith(node.getOutputs()[0], identity);
-            builder.removeNode(node);
-            commitOptimizationPatch(builder, historyManager, {
-                passName: this.name,
-                sourceNodeIds: [opId],
-                sourceOpTypes: ["Concat"],
-            });
+            const outNode = node.getOutputs()[0];
+            if (deferredRemovals !== undefined) {
+                builder.replaceAllUsesWith(outNode, identity, deferredRemovals);
+                deferredRemovals.push(node);
+                deferredIds?.add(opId);
+                deferredIds?.add(outNode.id);
+            } else {
+                builder.replaceAllUsesWith(outNode, identity);
+                builder.removeNode(node);
+                commitOptimizationPatch(builder, historyManager, {
+                    passName: this.name,
+                    sourceNodeIds: [opId],
+                    sourceOpTypes: ["Concat"],
+                });
+            }
             return true;
         }
         return false;
@@ -184,6 +250,8 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         graph: OnnxGraph.Class,
         capturedIds: Set<string>,
         historyManager?: HistoryManager,
+        deferredRemovals?: BaseNode.Class[],
+        deferredIds?: Set<string>,
     ): boolean {
         if (node.getMetadata("cacheRead") === true) return false;
         const inputs = node.getInputs();
@@ -192,7 +260,13 @@ export class ShapeOptimizationPass extends BaseGraphPass {
 
         const src = inputs[0];
         const out = outputs[0];
-        if (!graph.hasNode(src.id) || src.is(RegionArgumentNode)) return false;
+        if (
+            !graph.hasNode(src.id) ||
+            deferredIds?.has(src.id) === true ||
+            src.is(RegionArgumentNode)
+        ) {
+            return false;
+        }
         if (!out.is(TensorNode)) return false;
         const outTensor = out.as(TensorNode);
         if (outTensor.type !== "intermediate" || outTensor.outgoers.length === 0) return false;
@@ -207,16 +281,23 @@ export class ShapeOptimizationPass extends BaseGraphPass {
             this.trackHistory,
             historyManager,
         );
-        builder.replaceAllUsesWith(outTensor, src);
-        builder.removeNode(node);
-        if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
-            builder.removeNode(outTensor);
+        if (deferredRemovals !== undefined) {
+            builder.replaceAllUsesWith(outTensor, src, deferredRemovals);
+            deferredRemovals.push(node);
+            deferredIds?.add(opId);
+            deferredIds?.add(outTensor.id);
+        } else {
+            builder.replaceAllUsesWith(outTensor, src);
+            builder.removeNode(node);
+            if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
+                builder.removeNode(outTensor);
+            }
+            commitOptimizationPatch(builder, historyManager, {
+                passName: this.name,
+                sourceNodeIds: [opId],
+                sourceOpTypes: ["Identity"],
+            });
         }
-        commitOptimizationPatch(builder, historyManager, {
-            passName: this.name,
-            sourceNodeIds: [opId],
-            sourceOpTypes: ["Identity"],
-        });
         return true;
     }
 
@@ -229,6 +310,9 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         graph: OnnxGraph.Class,
         capturedIds: Set<string>,
         historyManager?: HistoryManager,
+        deferredRemovals?: BaseNode.Class[],
+        deferredIds?: Set<string>,
+        orphanConstCandidates?: ConstantNode.Class[],
     ): boolean {
         const inputs = node.getInputs();
         const outputs = node.getOutputs();
@@ -236,7 +320,13 @@ export class ShapeOptimizationPass extends BaseGraphPass {
 
         const src = inputs[0];
         const out = outputs[0];
-        if (!graph.hasNode(src.id) || src.is(RegionArgumentNode)) return false;
+        if (
+            !graph.hasNode(src.id) ||
+            deferredIds?.has(src.id) === true ||
+            src.is(RegionArgumentNode)
+        ) {
+            return false;
+        }
         if (!out.is(TensorNode)) return false;
         const outTensor = out.as(TensorNode);
         if (outTensor.type !== "intermediate" || outTensor.outgoers.length === 0) return false;
@@ -263,17 +353,27 @@ export class ShapeOptimizationPass extends BaseGraphPass {
             this.trackHistory,
             historyManager,
         );
-        builder.replaceAllUsesWith(outTensor, src);
-        builder.removeNode(node);
-        if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
-            builder.removeNode(outTensor);
+        if (deferredRemovals !== undefined) {
+            builder.replaceAllUsesWith(outTensor, src, deferredRemovals);
+            deferredRemovals.push(node);
+            deferredIds?.add(opId);
+            deferredIds?.add(outTensor.id);
+            if (shapeArg.is(ConstantNode)) {
+                orphanConstCandidates?.push(shapeArg.as(ConstantNode));
+            }
+        } else {
+            builder.replaceAllUsesWith(outTensor, src);
+            builder.removeNode(node);
+            if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
+                builder.removeNode(outTensor);
+            }
+            cleanupOrphanConstant(shapeArg, graph, capturedIds, builder);
+            commitOptimizationPatch(builder, historyManager, {
+                passName: this.name,
+                sourceNodeIds: [opId],
+                sourceOpTypes: ["Reshape"],
+            });
         }
-        cleanupOrphanConstant(shapeArg, graph, capturedIds, builder);
-        commitOptimizationPatch(builder, historyManager, {
-            passName: this.name,
-            sourceNodeIds: [opId],
-            sourceOpTypes: ["Reshape"],
-        });
         return true;
     }
 
@@ -285,6 +385,8 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         node: OperationNode.Class,
         graph: OnnxGraph.Class,
         historyManager?: HistoryManager,
+        deferredRemovals?: BaseNode.Class[],
+        deferredIds?: Set<string>,
     ): boolean {
         const inputs = node.getInputs();
         if (!inputs || inputs.length !== 2) return false;
@@ -345,13 +447,21 @@ export class ShapeOptimizationPass extends BaseGraphPass {
             );
             const [storeOut] = builder.createOp("Reshape", [mathOut, outShape]);
 
-            builder.replaceAllUsesWith(node.getOutputs()[0], storeOut);
-            builder.removeNode(node);
-            commitOptimizationPatch(builder, historyManager, {
-                passName: this.name,
-                sourceNodeIds: [opId],
-                sourceOpTypes: [opType],
-            });
+            const outNode = node.getOutputs()[0];
+            if (deferredRemovals !== undefined) {
+                builder.replaceAllUsesWith(outNode, storeOut, deferredRemovals);
+                deferredRemovals.push(node);
+                deferredIds?.add(opId);
+                deferredIds?.add(outNode.id);
+            } else {
+                builder.replaceAllUsesWith(outNode, storeOut);
+                builder.removeNode(node);
+                commitOptimizationPatch(builder, historyManager, {
+                    passName: this.name,
+                    sourceNodeIds: [opId],
+                    sourceOpTypes: [opType],
+                });
+            }
             return true;
         }
 
@@ -366,6 +476,8 @@ export class ShapeOptimizationPass extends BaseGraphPass {
         node: OperationNode.Class,
         graph: OnnxGraph.Class,
         historyManager?: HistoryManager,
+        deferredRemovals?: BaseNode.Class[],
+        deferredIds?: Set<string>,
     ): boolean {
         const inputs = node.getInputs();
         if (!inputs || inputs.length !== 2) return false;
@@ -397,13 +509,21 @@ export class ShapeOptimizationPass extends BaseGraphPass {
                 // Mul will automatically broadcast [M, 1] and [1, N] to [M, N]
                 const [mulOut] = builder.createOp("Mul", [A, B]);
 
-                builder.replaceAllUsesWith(node.getOutputs()[0], mulOut);
-                builder.removeNode(node);
-                commitOptimizationPatch(builder, historyManager, {
-                    passName: this.name,
-                    sourceNodeIds: [opId],
-                    sourceOpTypes: ["MatMul"],
-                });
+                const outNode = node.getOutputs()[0];
+                if (deferredRemovals !== undefined) {
+                    builder.replaceAllUsesWith(outNode, mulOut, deferredRemovals);
+                    deferredRemovals.push(node);
+                    deferredIds?.add(opId);
+                    deferredIds?.add(outNode.id);
+                } else {
+                    builder.replaceAllUsesWith(outNode, mulOut);
+                    builder.removeNode(node);
+                    commitOptimizationPatch(builder, historyManager, {
+                        passName: this.name,
+                        sourceNodeIds: [opId],
+                        sourceOpTypes: ["MatMul"],
+                    });
+                }
 
                 return true;
             }

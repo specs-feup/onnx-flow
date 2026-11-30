@@ -187,10 +187,14 @@ export class OnnxGraphExporter {
 
         const rawBytes = toU8(tensor.rawData);
         if (rawBytes !== undefined && rawBytes.length > 0) {
-            sanitized["rawData"] = {
-                type: "Buffer",
-                data: Array.from(rawBytes),
-            };
+            // Keep as a Node Buffer: protobufjs encodes it directly without an 8x
+            // number[] copy, while Buffer.prototype.toJSON() still emits
+            // { type: "Buffer", data: [...] } if serialized via JSON.stringify().
+            sanitized["rawData"] = Buffer.from(
+                rawBytes.buffer,
+                rawBytes.byteOffset,
+                rawBytes.byteLength,
+            );
         }
 
         return sanitized as TensorProto;

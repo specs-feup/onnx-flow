@@ -40,8 +40,15 @@ export interface LoopRegionResult {
 }
 
 /**
+ * Above this static element count, emit a native `ConstantOfShape` op instead of
+ * materializing a literal zero-filled `ConstantNode` tensor in the protobuf.
+ */
+const MAX_LITERAL_ZERO_CARRY = 256;
+
+/**
  * Allocates a zero-initialized 1D flat accumulator carry buffer (`ConstantNode`
- * for static shapes, or `Expand(0, flatLen)` for dynamic shapes).
+ * for small static shapes, `ConstantOfShape` for large static shapes, or
+ * `Expand(0, flatLen)` for dynamic shapes).
  */
 export function createAccumulatorCarry(
     outerBuilder: GraphBuilder,
@@ -54,10 +61,21 @@ export function createAccumulatorCarry(
 
     if (Array.isArray(carryLen)) {
         const flatLen = carryLen.reduce((a, b) => a * b, 1);
-        initialVal = outerBuilder.createConstant(
-            `init_carry_${tag}`,
-            zeroTensor(elemTy, [flatLen]),
-        );
+        if (flatLen <= MAX_LITERAL_ZERO_CARRY) {
+            initialVal = outerBuilder.createConstant(
+                `init_carry_${tag}`,
+                zeroTensor(elemTy, [flatLen]),
+            );
+        } else {
+            const carryShape = outerBuilder.createConstant(
+                `init_carry_shape_${tag}`,
+                int64Vec([flatLen]),
+            );
+            const cosAttrs = elemTy === DataType.FLOAT ? {} : { value: zeroTensor(elemTy, [1]) };
+            [initialVal] = outerBuilder.createOp("ConstantOfShape", [carryShape], cosAttrs, [
+                { type: elemTy, shape: [flatLen] },
+            ]);
+        }
         internalShape = [flatLen];
     } else {
         const zeroScalar = outerBuilder.createConstant(`zero_${tag}`, zeroTensor(elemTy, []));

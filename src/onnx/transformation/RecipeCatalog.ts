@@ -123,6 +123,7 @@ import { LowerLogSoftmaxRecipe } from "./canonicalization/recipes/LowerLogSoftma
 import { LowerLpNormalizationRecipe } from "./canonicalization/recipes/LowerLpNormalizationRecipe.js";
 import { LowerMatMulIntegerRecipe } from "./canonicalization/recipes/LowerMatMulIntegerRecipe.js";
 import { LowerOneHotRecipe } from "./canonicalization/recipes/LowerOneHotRecipe.js";
+import { LowerQLinearAddRecipe } from "./canonicalization/recipes/LowerQLinearAddRecipe.js";
 import { LowerQLinearConvRecipe } from "./canonicalization/recipes/LowerQLinearConvRecipe.js";
 import { LowerQLinearMatMulRecipe } from "./canonicalization/recipes/LowerQLinearMatMulRecipe.js";
 import { LowerSplitRecipe } from "./canonicalization/recipes/LowerSplitRecipe.js";
@@ -270,6 +271,7 @@ export {
     LowerLpNormalizationRecipe,
     LowerMatMulIntegerRecipe,
     LowerOneHotRecipe,
+    LowerQLinearAddRecipe,
     LowerQLinearConvRecipe,
     LowerQLinearMatMulRecipe,
     LowerSplitRecipe,
@@ -442,6 +444,7 @@ export const Recipes = {
         LpNormalization: LowerLpNormalizationRecipe,
         MatMulInteger: LowerMatMulIntegerRecipe,
         OneHot: LowerOneHotRecipe,
+        QLinearAdd: LowerQLinearAddRecipe,
         QLinearConv: LowerQLinearConvRecipe,
         QLinearMatMul: LowerQLinearMatMulRecipe,
         Split: LowerSplitRecipe,
@@ -625,6 +628,7 @@ export function createDefaultCanonicalizationRecipes(): DecompositionRecipe[] {
         new LowerLpNormalizationRecipe(),
         new LowerMatMulIntegerRecipe(),
         new LowerOneHotRecipe(),
+        new LowerQLinearAddRecipe(),
         new LowerQLinearConvRecipe(),
         new LowerQLinearMatMulRecipe(),
         new LowerSplitRecipe(),

@@ -4,6 +4,28 @@ All notable changes to `@specs-feup/onnx-flow` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-11-30
+
+### Added
+- **Quantized & Dynamic Lowering Coverage (165 Recipes)**:
+  - Added `LowerQLinearAddRecipe` (`com.microsoft::QLinearAdd`) and `QLinearAdd` schema registration.
+  - Added dynamic `SAME_UPPER` / `SAME_LOWER` padding support to `LowerConvRecipe` and full dynamic batch/channel/spatial support to `LowerConvNDRecipe`.
+  - Added exact signed scalar `INT64`/`INT32` `Div` and `Mod` (`fmod=0` and `fmod=1`) binary long-division lowering (`ScalarIntDivMod`) in `PostLoopLoweringPass`, plus 1D integer `ReduceProd` unrolling (`len 1..8`) and dynamic-`k` support in `LowerScatterNDRecipe`.
+  - Added `ZooRegressions` unit test suite (14 tests) covering real-world ONNX Model Zoo architectures across 7 ML families.
+
+### Changed
+- **Large-Model Memory & Compile-Time Optimizations**:
+  - Switched large static accumulator carry buffers (`> 256` elements) in `LoopBuilder.createAccumulatorCarry()` from literal zero-filled `ConstantNode` arrays to native `ConstantOfShape`, eliminating hundreds of MB of dead zero tensors on large CNNs.
+  - Preserved `rawData` as zero-copy Node `Buffer`s in `OnnxGraphExporter.sanitizeTensor()` and skipped `ArrayBuffer.isView` / primitive arrays in `JsonToOnnx` (`fixBuffers` & `coerceNumericFields`), eliminating multi-GB export OOMs.
+  - Added `OnnxGraph.topologyAddVersion`, cached `SubgraphMeta`, `WeakMap` patch lookup in `HistoryManager`, `GraphQueries` producer maps, BFS pruning in `LoopChainFinder`, and batched node removal in `DCE`, `ConstantFolding`, `ShapeOptimization`, `AlgebraicSimplification`, `CSE`, and `LoopChainLowerer`.
+  - Lowered zero-fill `Expand` carry allocations before post-loop canonicalization, optimized dynamic-batch 1×1 `Conv → MatMul` reshapes, removed redundant `Expand` ops in `LowerQuantizeLinear`/`LowerDequantizeLinear`, and elided inference-mode `Dropout`.
+
+### Fixed
+- Fixed numeric tensor ID collisions, `AttributeType.STRING` UTF-8 decoding, `AttributeType.TENSOR` export, protobuf string `TensorProto.dims`/`dataType` normalization, and custom node `domain` + non-default `opsetImport` preservation in `OnnxGraphLoader` / `OnnxGraphExporter`.
+- Upgraded `LowerErfRecipe` to range-clamped Abramowitz & Stegun 7.1.26 (eliminating extreme-input polynomial divergence).
+- Fixed `LowerSliceRecipe` negative `axes` / dynamic bounds handling and `Slice.inferShape` dynamic bounds + negative step clamping.
+- Fixed `PostLoopLoweringPass` recursion into `If` branches and added unique monotonic scope prefixes to prevent nested-region tensor name collisions in `TopoSort`.
+
 ## [1.1.1] - 2026-11-29
 
 ### Fixed

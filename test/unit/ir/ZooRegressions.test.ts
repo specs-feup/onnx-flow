@@ -1,20 +1,26 @@
 import { describe, expect, it } from "vitest";
+import * as ort from "onnxruntime-web";
 import {
     AttributeType,
     BUILTIN_TARGET_PROFILES,
+    ConstantNode,
     DataType,
     GraphBuilder,
     HistoryManager,
     OnnxGraph,
     OnnxGraphTransformer,
+    collectGraphMetrics,
     createGraph,
+    exportGraphToOnnxBuffer,
     initializeSchemaRegistry,
     makeTensorProto,
     type RawOnnxModel,
 } from "../../../src/api.js";
 import { OnnxGraphExporter } from "../../../src/io/OnnxGraphExporter.js";
 import { AlgebraicSimplificationPass } from "../../../src/onnx/transformation/optimization/AlgebraicSimplificationPass.js";
+import { createAccumulatorCarry } from "../../../src/onnx/transformation/loop-lowering/LoopBuilder.js";
 import { PostLoopLoweringPass } from "../../../src/onnx/transformation/loop-lowering/PostLoopLoweringPass.js";
+import { emitScalarIntDivMod } from "../../../src/onnx/transformation/loop-lowering/ScalarIntDivMod.js";
 import { TrackedGraphBuilder } from "../../../src/onnx/transformation/tracking/TrackedGraphBuilder.js";
 import { IndexingMode } from "../../../src/DecompositionOptions.js";
 
@@ -607,5 +613,342 @@ describe("Model Zoo regression fixes (Loader, Exporter, Dropout, If-branch PostL
         const gather = ops.find((o) => o.type === "Gather");
         expect(gather).toBeDefined();
         expect(gather!.attributes["axis"]).toBe(1);
+    });
+
+    it("lowers QLinearAdd, unrolls 1D INT64 ReduceProd on scalar-cgra, and matches dynamic-k ScatterND", () => {
+        // 1. QLinearAdd lowering
+        const gq = OnnxGraph.create();
+        const bq = new GraphBuilder(gq, "qa");
+        const a = bq.createTensor("A", DataType.UINT8, [1, 4], "input");
+        const b = bq.createTensor("B", DataType.UINT8, [4], "input");
+        const sc = bq.createConstant("sc", makeTensorProto(DataType.FLOAT, [], [0.1]));
+        const zp = bq.createConstant("zp", makeTensorProto(DataType.UINT8, [], [0]));
+        const [qOut] = bq.createOp("QLinearAdd", [a, sc, zp, b, sc, zp, sc, zp], {}, [
+            { type: DataType.UINT8, shape: [1, 4] },
+        ]);
+        gq.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === qOut.id)
+            ?.setType("output");
+        new OnnxGraphTransformer({
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+            recipeFilter: { allowedRecipes: ["LowerQLinearAdd"] },
+        }).apply(gq);
+        const qTypes = gq
+            .getOperationNodes()
+            .toArray()
+            .map((o) => o.type);
+        expect(qTypes).not.toContain("QLinearAdd");
+        expect(qTypes).toContain("DequantizeLinear");
+        expect(qTypes).toContain("Add");
+        expect(qTypes).toContain("QuantizeLinear");
+
+        // 2. PostLoopLoweringPass unrolls 1D INT64 ReduceProd on scalar-cgra
+        const gr = OnnxGraph.create();
+        const br = new GraphBuilder(gr, "rp");
+        const shVec = br.createTensor("sh", DataType.INT64, [4], "input");
+        const ax0 = br.createConstant("ax0", makeTensorProto(DataType.INT64, [1], [0]));
+        const [rpOut] = br.createOp("ReduceProd", [shVec, ax0], { keepdims: 0 }, [
+            { type: DataType.INT64, shape: [] },
+        ]);
+        gr.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === rpOut.id)
+            ?.setType("output");
+        const hm = new HistoryManager(gr);
+        const pass = new PostLoopLoweringPass({
+            loopLowering: true,
+            coalesce: true,
+            fuse: true,
+            indexingMode: IndexingMode.Pointer,
+            useScanOutputs: false,
+            fuseMultiOutput: false,
+            targetProfile: BUILTIN_TARGET_PROFILES["scalar-cgra"],
+        });
+        expect(pass.run(gr, hm)).toBe(true);
+        const rpTypes = gr
+            .getOperationNodes()
+            .toArray()
+            .map((o) => o.type);
+        expect(rpTypes).not.toContain("ReduceProd");
+        expect(rpTypes.filter((t) => t === "Gather").length).toBe(4);
+        expect(rpTypes.filter((t) => t === "Mul").length).toBe(3);
+
+        // 3. LowerScatterND matches when indices last dim is dynamic (-1)
+        const gs = OnnxGraph.create();
+        const bs = new GraphBuilder(gs, "snd");
+        const data = bs.createTensor("D", DataType.FLOAT, [-1, 1, -1, -1], "input");
+        const idx = bs.createTensor("I", DataType.INT64, [-1, 1, -1, 1, -1], "input");
+        const upd = bs.createTensor("U", DataType.FLOAT, [-1, -1, -1, -1], "input");
+        const [sOut] = bs.createOp("ScatterND", [data, idx, upd], {}, [
+            { type: DataType.FLOAT, shape: [-1, 1, -1, -1] },
+        ]);
+        gs.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === sOut.id)
+            ?.setType("output");
+        new OnnxGraphTransformer({
+            targetProfile: BUILTIN_TARGET_PROFILES["scalar-cgra"],
+        }).apply(gs);
+        const sTypes = gs
+            .getOperationNodes()
+            .toArray()
+            .map((o) => o.type);
+        expect(sTypes).not.toContain("ScatterND");
+        expect(sTypes).toContain("Loop");
+    });
+
+    it("uses ConstantOfShape for large static accumulator carries instead of literal zero arrays", () => {
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "carry");
+
+        // Small static carry (<= 256) stays a compact ConstantNode
+        const smallCarry = createAccumulatorCarry(b, DataType.FLOAT, [4, 4], "small");
+        expect(smallCarry.initialVal.is(ConstantNode)).toBe(true);
+
+        // Large static carry (> 256) emits native ConstantOfShape without materializing zeros
+        const largeFloat = createAccumulatorCarry(b, DataType.FLOAT, [1, 16, 16, 16], "large_f");
+        expect(largeFloat.initialVal.is(ConstantNode)).toBe(false);
+        expect(largeFloat.shape).toEqual([4096]);
+
+        const largeInt = createAccumulatorCarry(b, DataType.INT64, [1, 1024], "large_i");
+        expect(largeInt.initialVal.is(ConstantNode)).toBe(false);
+        expect(largeInt.shape).toEqual([1024]);
+
+        const cosOps = g
+            .getOperationNodes()
+            .toArray()
+            .filter((o) => o.type === "ConstantOfShape");
+        expect(cosOps.length).toBe(2);
+        // Non-FLOAT carry sets explicit single-element zero tensor attribute
+        expect(cosOps.some((o) => "value" in o.attributes)).toBe(true);
+        // No huge literal float/int arrays created in graph
+        for (const c of g.getConstantNodes()) {
+            const fl = c.constantValue.floatData?.length ?? 0;
+            const il = c.constantValue.int64Data?.length ?? 0;
+            expect(Math.max(fl, il)).toBeLessThanOrEqual(256);
+        }
+    });
+
+    it("exports large rawData Buffers without copying to number[] or calling Object.keys on TypedArrays", async () => {
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "rawbuf");
+        const x = b.createTensor("x", DataType.FLOAT, [1, 4096], "input");
+        const weightBytes = Buffer.alloc(4096 * 4);
+        weightBytes.writeFloatLE(1.25, 0);
+        const w = b.createConstant("w", {
+            dataType: DataType.FLOAT,
+            dims: [4096],
+            rawData: { type: "Buffer", data: weightBytes },
+        });
+        const [y] = b.createOp("Add", [x, w], {}, [{ type: DataType.FLOAT, shape: [1, 4096] }]);
+        g.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === y.id)
+            ?.setType("output");
+
+        const exported = OnnxGraphExporter.exportToOnnxJson(g);
+        const initW = exported.graph?.initializer?.find((t) => t.name === w.id);
+        expect(Buffer.isBuffer(initW?.rawData)).toBe(true);
+        // JSON.stringify still yields standard Node Buffer JSON shape
+        const parsed = JSON.parse(JSON.stringify(initW)) as {
+            rawData?: { type?: string; data?: number[] };
+        };
+        expect(parsed.rawData?.type).toBe("Buffer");
+        expect(parsed.rawData?.data?.length).toBe(4096 * 4);
+
+        const encoded = await exportGraphToOnnxBuffer(g);
+        expect(encoded.byteLength).toBeGreaterThan(4096 * 4);
+    });
+
+    it("lowers dynamic 2D SAME_UPPER Conv and dynamic 1D Conv with bias to 100% scalar-cgra and matches ORT", async () => {
+        ort.env.wasm.numThreads = 1;
+        const cgra = BUILTIN_TARGET_PROFILES["scalar-cgra"];
+        const runPair = async (
+            buildGraph: () => OnnxGraph.Class,
+            feeds: Record<string, ort.Tensor>,
+        ): Promise<void> => {
+            const gBefore = buildGraph();
+            const gAfter = buildGraph();
+            new OnnxGraphTransformer({ targetProfile: cgra }).apply(gAfter);
+
+            const metrics = collectGraphMetrics(gAfter);
+            const residual = Object.keys(metrics.opCountsByType).filter(
+                (t) => !cgra.nativePrimitives.has(t),
+            );
+            expect(residual).toEqual([]);
+
+            const bufBefore = await exportGraphToOnnxBuffer(gBefore);
+            const bufAfter = await exportGraphToOnnxBuffer(gAfter);
+            const sBefore = await ort.InferenceSession.create(bufBefore, {
+                executionProviders: ["wasm"],
+                intraOpNumThreads: 1,
+            });
+            const sAfter = await ort.InferenceSession.create(bufAfter, {
+                executionProviders: ["wasm"],
+                intraOpNumThreads: 1,
+            });
+            try {
+                const outB = await sBefore.run(feeds);
+                const outA = await sAfter.run(feeds);
+                for (const name of sBefore.outputNames) {
+                    expect(outA[name].dims).toEqual(outB[name].dims);
+                    const da = outA[name].data as Float32Array;
+                    const db = outB[name].data as Float32Array;
+                    expect(da.length).toBe(db.length);
+                    for (let i = 0; i < da.length; i++) {
+                        expect(Math.abs(da[i] - db[i])).toBeLessThan(1e-4);
+                    }
+                }
+            } finally {
+                await sBefore.release();
+                await sAfter.release();
+            }
+        };
+
+        // 1. Dynamic 2D Conv with auto_pad="SAME_UPPER" & stride=[2,2] (tiny-yolov3 pattern)
+        const w2d = Float32Array.from({ length: 2 * 2 * 3 * 3 }, (_, i) => ((i % 7) - 3) * 0.25);
+        const b2d = Float32Array.from([0.1, -0.2]);
+        await runPair(
+            () => {
+                const g = OnnxGraph.create();
+                const b = new GraphBuilder(g, "c2d");
+                const x = b.createTensor("x", DataType.FLOAT, [-1, 2, -1, -1], "input");
+                const w = b.createConstant(
+                    "w",
+                    makeTensorProto(DataType.FLOAT, [2, 2, 3, 3], Array.from(w2d)),
+                );
+                const bias = b.createConstant(
+                    "b",
+                    makeTensorProto(DataType.FLOAT, [2], Array.from(b2d)),
+                );
+                const [y] = b.createOp(
+                    "Conv",
+                    [x, w, bias],
+                    { auto_pad: "SAME_UPPER", strides: [2, 2], kernel_shape: [3, 3] },
+                    [{ type: DataType.FLOAT, shape: [-1, 2, -1, -1] }],
+                );
+                g.getTensorNodes()
+                    .toArray()
+                    .find((t) => t.id === y.id)
+                    ?.setType("output");
+                return g;
+            },
+            {
+                c2d_x: new ort.Tensor(
+                    "float32",
+                    Float32Array.from({ length: 1 * 2 * 5 * 5 }, (_, i) => (i - 20) * 0.1),
+                    [1, 2, 5, 5],
+                ),
+            },
+        );
+
+        // 2. Dynamic 1D Conv with bias, pads=[1,1], stride=[2] (silero-vad pattern)
+        const w1d = Float32Array.from({ length: 3 * 2 * 3 }, (_, i) => ((i % 5) - 2) * 0.3);
+        const b1d = Float32Array.from([0.5, -0.1, 0.2]);
+        await runPair(
+            () => {
+                const g = OnnxGraph.create();
+                const b = new GraphBuilder(g, "c1d");
+                const x = b.createTensor("x", DataType.FLOAT, [-1, -1, -1], "input");
+                const w = b.createConstant(
+                    "w",
+                    makeTensorProto(DataType.FLOAT, [3, 2, 3], Array.from(w1d)),
+                );
+                const bias = b.createConstant(
+                    "b",
+                    makeTensorProto(DataType.FLOAT, [3], Array.from(b1d)),
+                );
+                const [y] = b.createOp(
+                    "Conv",
+                    [x, w, bias],
+                    { pads: [1, 1], strides: [2], kernel_shape: [3] },
+                    [{ type: DataType.FLOAT, shape: [-1, 3, -1] }],
+                );
+                g.getTensorNodes()
+                    .toArray()
+                    .find((t) => t.id === y.id)
+                    ?.setType("output");
+                return g;
+            },
+            {
+                c1d_x: new ort.Tensor(
+                    "float32",
+                    Float32Array.from({ length: 2 * 2 * 7 }, (_, i) => (i - 10) * 0.15),
+                    [2, 2, 7],
+                ),
+            },
+        );
+    });
+
+    it("lowers signed scalar INT64 Div and Mod (const & dynamic divisors, fmod=0 & fmod=1) bit-exactly in ORT", async () => {
+        ort.env.wasm.numThreads = 1;
+        const cgra = BUILTIN_TARGET_PROFILES["scalar-cgra"];
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "idiv_test");
+
+        const aIn = b.createTensor("a", DataType.INT64, [], "input");
+        const bIn = b.createTensor("b", DataType.INT64, [], "input");
+        const c3 = b.createConstant("c3", makeTensorProto(DataType.INT64, [], [3]));
+
+        const qConst = emitScalarIntDivMod(b, aIn, c3, "Div", 0, DataType.INT64, "qc");
+        const qDyn = emitScalarIntDivMod(b, aIn, bIn, "Div", 0, DataType.INT64, "qd");
+        const mPy = emitScalarIntDivMod(b, aIn, bIn, "Mod", 0, DataType.INT64, "mpy");
+        const mC = emitScalarIntDivMod(b, aIn, bIn, "Mod", 1, DataType.INT64, "mc");
+
+        const outNodes = [qConst, qDyn, mPy, mC];
+        for (const n of outNodes) {
+            g.getTensorNodes()
+                .toArray()
+                .find((t) => t.id === n.id)
+                ?.setType("output");
+        }
+
+        const metrics = collectGraphMetrics(g);
+        const residual = Object.keys(metrics.opCountsByType).filter(
+            (t) => !cgra.nativePrimitives.has(t),
+        );
+        expect(residual).toEqual([]);
+
+        const buf = await exportGraphToOnnxBuffer(g);
+        const sess = await ort.InferenceSession.create(buf, {
+            executionProviders: ["wasm"],
+            intraOpNumThreads: 1,
+        });
+        try {
+            const cases: [number, number][] = [
+                [0, 5],
+                [2, 5],
+                [5, 5],
+                [17, 3],
+                [-17, 3],
+                [17, -3],
+                [-17, -3],
+                [-6, 3],
+                [1024, 7],
+            ];
+            for (const [av, bv] of cases) {
+                const res = await sess.run({
+                    [aIn.id]: new ort.Tensor("int64", BigInt64Array.from([BigInt(av)]), []),
+                    [bIn.id]: new ort.Tensor("int64", BigInt64Array.from([BigInt(bv)]), []),
+                });
+                const expQc = Math.trunc(av / 3);
+                const expQd = Math.trunc(av / bv);
+                const expMc = av - expQd * bv;
+                const expMpy = ((av % bv) + bv) % bv;
+                // JS ((a%b)+b)%b handles positive b; for negative b adjust Python mod:
+                const pyMod = expMc !== 0 && expMc < 0 !== bv < 0 ? expMc + bv : expMc;
+                expect(Number((res[qConst.id].data as BigInt64Array)[0])).toBe(expQc);
+                expect(Number((res[qDyn.id].data as BigInt64Array)[0])).toBe(expQd);
+                expect(Number((res[mPy.id].data as BigInt64Array)[0])).toBe(
+                    bv > 0 ? expMpy : pyMod,
+                );
+                expect(Number((res[mC.id].data as BigInt64Array)[0])).toBe(expMc);
+            }
+        } finally {
+            await sess.release();
+        }
     });
 });

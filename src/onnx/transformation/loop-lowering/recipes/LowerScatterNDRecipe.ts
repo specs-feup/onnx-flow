@@ -69,7 +69,8 @@ export class LowerScatterNDRecipe implements LoopLoweringRecipe {
             return false;
         }
         const updDims = toStaticShape(ins[2].shape);
-        const k = idxDims[idxDims.length - 1];
+        const rawK = idxDims[idxDims.length - 1];
+        const k = rawK > 0 ? rawK : idxDims.length - 1 + dataDims.length - updDims.length;
         return (
             k >= 1 &&
             k <= dataDims.length &&
@@ -136,7 +137,8 @@ export class LowerScatterNDRecipe implements LoopLoweringRecipe {
         const rawIdxDims = toStaticShape(ins[1].shape);
         const rawUpdDims = toStaticShape(ins[2].shape);
         const q = rawIdxDims.length;
-        const k = rawIdxDims[q - 1];
+        const rawK = rawIdxDims[q - 1];
+        const k = rawK > 0 ? rawK : q - 1 + rawDataDims.length - rawUpdDims.length;
         const reduction = getStringAttr(op, "reduction", "none");
 
         const rawData = resolveRecipeInput(

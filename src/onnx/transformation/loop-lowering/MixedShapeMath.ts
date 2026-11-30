@@ -227,7 +227,7 @@ export function captureMixedList(
     );
 }
 
-/** Computes head pads and spatial output dims for Pool ops with static or dynamic spatial dims. */
+/** Computes head/tail pads and spatial output dims for Pool/Conv ops with static or dynamic spatial dims. */
 export function resolvePoolShapeAndPadsMixed(
     autoPad: string,
     inSpatial: (number | ConcreteValueNode)[],
@@ -238,7 +238,11 @@ export function resolvePoolShapeAndPadsMixed(
     ceilMode: number,
     builder: GraphBuilder,
     tag: string,
-): { pHeads: (number | ConcreteValueNode)[]; outSpatial: (number | ConcreteValueNode)[] } {
+): {
+    pHeads: (number | ConcreteValueNode)[];
+    pTails: (number | ConcreteValueNode)[];
+    outSpatial: (number | ConcreteValueNode)[];
+} {
     const spatialRank = inSpatial.length;
     if (!inSpatial.some((d) => typeof d !== "number")) {
         const staticIn = inSpatial as number[];
@@ -254,12 +258,17 @@ export function resolvePoolShapeAndPadsMixed(
                 ceilMode,
             ),
         );
-        return { pHeads: pads.slice(0, spatialRank), outSpatial };
+        return {
+            pHeads: pads.slice(0, spatialRank),
+            pTails: pads.slice(spatialRank, spatialRank * 2),
+            outSpatial,
+        };
     }
 
     const zeroI64 = builder.createConstant(`${tag}_z`, scalarInt64(0));
     const oneI64 = builder.createConstant(`${tag}_o`, scalarInt64(1));
     const pHeads: (number | ConcreteValueNode)[] = [];
+    const pTails: (number | ConcreteValueNode)[] = [];
     const outSpatial: (number | ConcreteValueNode)[] = [];
 
     for (let d = 0; d < spatialRank; d++) {
@@ -281,6 +290,7 @@ export function resolvePoolShapeAndPadsMixed(
                     : [],
             );
             pHeads.push(singlePads[0]);
+            pTails.push(singlePads[1]);
             outSpatial.push(inferPoolDim(inD, k, s, singlePads[0], singlePads[1], dil, ceilMode));
             continue;
         }
@@ -313,7 +323,9 @@ export function resolvePoolShapeAndPadsMixed(
                     ? builder.createOp("Add", [totalPad, oneI64])[0]
                     : totalPad;
             const [pHead] = builder.createOp("Div", [padNum, twoC]);
+            const [pTail] = builder.createOp("Sub", [totalPad, pHead]);
             pHeads.push(pHead);
+            pTails.push(pTail);
             outSpatial.push(outDim);
             continue;
         }
@@ -321,6 +333,7 @@ export function resolvePoolShapeAndPadsMixed(
         const pHead = autoPad === "VALID" ? 0 : (explicitPads[d] ?? 0);
         const pTail = autoPad === "VALID" ? 0 : (explicitPads[spatialRank + d] ?? 0);
         pHeads.push(pHead);
+        pTails.push(pTail);
 
         const delta = pHead + pTail - effK;
         const [num] = builder.createOp("Add", [
@@ -357,5 +370,5 @@ export function resolvePoolShapeAndPadsMixed(
         outSpatial.push(clampedOut);
     }
 
-    return { pHeads, outSpatial };
+    return { pHeads, pTails, outSpatial };
 }

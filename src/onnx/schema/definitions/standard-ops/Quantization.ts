@@ -306,11 +306,53 @@ export const Binarizer: OpSchema = {
     ],
 };
 
+export const QLinearAdd: OpSchema = {
+    opType: "QLinearAdd",
+    sinceVersion: 1, // com.microsoft contrib op widely used in quantized ONNX models
+    category: OpCategory.ElementWise,
+    broadcastable: true,
+    hasState: false,
+    inputs: [
+        { name: "A", typeConstraint: "T" },
+        { name: "A_scale", typeConstraint: "T_float" },
+        { name: "A_zero_point", typeConstraint: "T" },
+        { name: "B", typeConstraint: "T" },
+        { name: "B_scale", typeConstraint: "T_float" },
+        { name: "B_zero_point", typeConstraint: "T" },
+        { name: "C_scale", typeConstraint: "T_float" },
+        { name: "C_zero_point", typeConstraint: "T" },
+    ],
+    outputs: [{ name: "C", typeConstraint: "T" }],
+    attributes: {},
+    inferShape: (inputs) => {
+        const shapeA = inputs[0]?.shape ?? [];
+        const shapeB = inputs[3]?.shape ?? [];
+        const outDtype =
+            inputs.length > 7
+                ? inputs[7].dtype
+                : inputs.length > 0
+                  ? inputs[0].dtype
+                  : DataType.UINT8;
+        const maxRank = Math.max(shapeA.length, shapeB.length);
+        const outShape: (number | string)[] = [];
+        for (let i = 0; i < maxRank; i++) {
+            const da = shapeA[shapeA.length - maxRank + i] ?? 1;
+            const db = shapeB[shapeB.length - maxRank + i] ?? 1;
+            if (da === 1) outShape.push(db);
+            else if (db === 1) outShape.push(da);
+            else if (da === db) outShape.push(da);
+            else outShape.push(-1);
+        }
+        return [{ shape: outShape, dtype: outDtype }];
+    },
+};
+
 export const QuantizationOps: OpSchema[] = [
     QuantizeLinear,
     QuantizeLinear21,
     DequantizeLinear,
     DequantizeLinear21,
+    QLinearAdd,
     QLinearConv,
     QLinearMatMul,
     DynamicQuantizeLinear,

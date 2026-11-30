@@ -1,3 +1,4 @@
+import type BaseNode from "@specs-feup/flow/graph/BaseNode";
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import type OperationNode from "../../ir/OperationNode.js";
 import type TensorNode from "../../ir/TensorNode.js";
@@ -57,9 +58,12 @@ export class CommonSubexpressionEliminationPass extends BaseGraphPass {
         // once a producer duplicate is merged, downstream consumers automatically share input IDs.
         const seenExprs = new Map<string, TensorNode.Class>();
         const ops = topologicalSortOperationNodes(graph);
+        const batchMode = !this.trackHistory || historyManager === undefined;
+        const deferredRemovals: BaseNode.Class[] = [];
+        const deferredIds = new Set<string>();
 
         for (const op of ops) {
-            if (!graph.hasNode(op.id)) continue;
+            if (!graph.hasNode(op.id) || deferredIds.has(op.id)) continue;
             if (NON_PURE_OR_CONTROL_OPS.has(op.type)) continue;
             if (op.regions.length > 0) continue;
             if (op.type === "Identity" && op.getMetadata("cacheRead") === true) continue;
@@ -75,6 +79,7 @@ export class CommonSubexpressionEliminationPass extends BaseGraphPass {
             if (
                 existingOut !== undefined &&
                 graph.hasNode(existingOut.id) &&
+                !deferredIds.has(existingOut.id) &&
                 existingOut.literalType === outTensor.literalType
             ) {
                 const opId = op.id;
@@ -87,20 +92,38 @@ export class CommonSubexpressionEliminationPass extends BaseGraphPass {
                     this.trackHistory,
                     historyManager,
                 );
-                builder.replaceAllUsesWith(outTensor, existingOut);
-                builder.removeNode(op);
-                if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
-                    builder.removeNode(outTensor);
+                if (batchMode) {
+                    builder.replaceAllUsesWith(outTensor, existingOut, deferredRemovals);
+                    deferredRemovals.push(op);
+                    deferredIds.add(opId);
+                    deferredIds.add(outTensor.id);
+                } else {
+                    builder.replaceAllUsesWith(outTensor, existingOut);
+                    builder.removeNode(op);
+                    if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
+                        builder.removeNode(outTensor);
+                    }
+                    commitOptimizationPatch(builder, historyManager, {
+                        passName: this.name,
+                        sourceNodeIds: [opId],
+                        sourceOpTypes: [opType],
+                    });
                 }
-                commitOptimizationPatch(builder, historyManager, {
-                    passName: this.name,
-                    sourceNodeIds: [opId],
-                    sourceOpTypes: [opType],
-                });
                 changed = true;
             } else {
                 seenExprs.set(key, outTensor);
             }
+        }
+
+        if (batchMode && deferredRemovals.length > 0) {
+            const batchBuilder = createOptimizationBuilder(
+                graph,
+                "CSE_batch",
+                "Remove deduplicated ops",
+                "cse",
+                false,
+            );
+            batchBuilder.removeNodes(deferredRemovals);
         }
 
         return changed;

@@ -1,16 +1,18 @@
 import type OnnxGraph from "../../../ir/OnnxGraph.js";
 import type OperationNode from "../../../ir/OperationNode.js";
-import type { DataType } from "../../../ir/OnnxTypes.js";
-import { type ValueNode, type ConcreteValueNode, type KnownShape } from "../../../ir/OnnxTypes.js";
+import {
+    DataType,
+    type ValueNode,
+    type ConcreteValueNode,
+    type KnownShape,
+} from "../../../ir/OnnxTypes.js";
 import {
     computeStrides,
     getIntAttr,
     getIntsAttr,
     getStringAttr,
-    inferConvDim,
     int64Vec,
     makeTensorProto,
-    resolveAutoPads,
     scalarInt64,
     toStaticShape,
 } from "../../../utils/index.js";
@@ -22,10 +24,18 @@ import type {
 import {
     buildAguPointer,
     buildLinearIndex,
+    buildMixedStrides,
+    captureMixedList,
     decodeMixedRadix,
     ensureFlatInput,
+    ensureInnerValueNode,
+    extractMixedDims,
     gatherScalar,
     getOrCreateIterationSpaceCounters,
+    mulMixed,
+    packShapeVector,
+    productMixed,
+    resolvePoolShapeAndPadsMixed,
     resolveRecipeInput,
 } from "../RecipeUtils.js";
 import { GraphBuilder } from "../../../ir/GraphBuilder.js";
@@ -37,12 +47,15 @@ export class LowerConvNDRecipe implements LoopLoweringRecipe {
     public readonly phase = "loop-lowering" as const;
     public readonly precision = "exact" as const;
     public readonly priority = 10;
-    public readonly shapeSupport = "static" as const;
+    public readonly shapeSupport = "dynamic" as const;
     public readonly tags = ["conv", "nd", "self-carry"] as const;
     public readonly exposesControlFlow = true;
     public readonly exposesDataAccess = true;
     public readonly producedOps = [
         "Loop",
+        "Shape",
+        "Concat",
+        "Max",
         "Reshape",
         "Gather",
         "ScatterElements",
@@ -66,91 +79,124 @@ export class LowerConvNDRecipe implements LoopLoweringRecipe {
         if (!ins || ins.length < 2) return false;
         const xDims = toStaticShape(ins[0].shape);
         const wDims = toStaticShape(ins[1].shape);
-        return (
-            xDims.length >= 3 &&
-            xDims.length === wDims.length &&
-            !xDims.includes(-1) &&
-            !wDims.includes(-1)
-        );
+        return xDims.length >= 3 && xDims.length === wDims.length && wDims.every((d) => d > 0);
     }
 
-    private resolvePadsAndOutDims(
+    private resolveMixedBounds(
         op: OperationNode.Class,
-        xDims: number[],
-        wDims: number[],
-    ): { pads: number[]; outDims: number[] } {
+        builder: GraphBuilder,
+        xNode: ValueNode,
+        tag: string,
+    ): {
+        dimsX: (number | ConcreteValueNode)[];
+        wDims: number[];
+        pHeads: (number | ConcreteValueNode)[];
+        outDims: (number | ConcreteValueNode)[];
+        strides: number[];
+        dilations: number[];
+        group: number;
+    } {
+        const ins = op.getInputs()!;
+        const xDims = toStaticShape(ins[0].shape);
+        const wDims = toStaticShape(ins[1].shape);
         const spatialRank = xDims.length - 2;
+        const group = getIntAttr(op, "group", 1);
         const kernelDims = wDims.slice(2);
         const strides = getIntsAttr(op, "strides", new Array<number>(spatialRank).fill(1));
         const dilations = getIntsAttr(op, "dilations", new Array<number>(spatialRank).fill(1));
         const autoPad = getStringAttr(op, "auto_pad", "NOTSET");
         const explicitPads = getIntsAttr(op, "pads", []);
 
-        const pads = resolveAutoPads(
+        // Input channel count is always statically known from W[1] * group.
+        const xShapeHint = [...xDims];
+        if (xShapeHint[1] <= 0) {
+            xShapeHint[1] = wDims[1] * group;
+        }
+        const dimsX = extractMixedDims(builder, xNode, xShapeHint, `${tag}_dx`);
+        const { pHeads, outSpatial } = resolvePoolShapeAndPadsMixed(
             autoPad,
-            xDims.slice(2),
+            dimsX.slice(2),
             kernelDims,
             strides,
             dilations,
             explicitPads,
+            0,
+            builder,
+            `${tag}_sp`,
         );
-        const outSpatial = xDims
-            .slice(2)
-            .map((inD, d) =>
-                inferConvDim(
-                    inD,
-                    kernelDims[d],
-                    strides[d] ?? 1,
-                    pads[d] ?? 0,
-                    pads[spatialRank + d] ?? 0,
-                    dilations[d] ?? 1,
-                ),
-            );
 
-        return { pads, outDims: [xDims[0], wDims[0], ...outSpatial] };
+        return {
+            dimsX,
+            wDims,
+            pHeads,
+            outDims: [dimsX[0], wDims[0], ...outSpatial],
+            strides,
+            dilations,
+            group,
+        };
     }
 
     getLoopBounds(
         op: OperationNode.Class,
         _outShape: KnownShape,
-    ): { totalIters: number; carryShape: number[] } {
+    ): {
+        totalIters: number | ConcreteValueNode;
+        carryShape: number[] | ConcreteValueNode;
+        targetShape?: number[] | ConcreteValueNode;
+    } {
         const ins = op.getInputs()!;
         const xDims = toStaticShape(ins[0].shape);
         const wDims = toStaticShape(ins[1].shape);
-        const { outDims } = this.resolvePadsAndOutDims(op, xDims, wDims);
-
-        const outTotal = outDims.reduce((a, b) => a * b, 1);
         const cInPerGroup = wDims[1];
         const kTotal = wDims.slice(2).reduce((a, b) => a * b, 1);
-        return { totalIters: outTotal * cInPerGroup * kTotal, carryShape: outDims };
+
+        const builder = new GraphBuilder(op.graph as OnnxGraph.Class, `cnd_bounds_${op.id}`);
+        const { outDims } = this.resolveMixedBounds(op, builder, ins[0], `cnd_b_${op.id}`);
+
+        if (!xDims.includes(-1) && outDims.every((d) => typeof d === "number")) {
+            const staticOut = outDims as number[];
+            const outTotal = staticOut.reduce((a, b) => a * b, 1);
+            return { totalIters: outTotal * cInPerGroup * kTotal, carryShape: staticOut };
+        }
+
+        const targetShape = packShapeVector(builder, outDims, `cnd_tsh_${op.id}`);
+        const outTotal = productMixed(builder, outDims, `cnd_otot_${op.id}`);
+        const axes0 = builder.createConstant(`cnd_ax0_${op.id}`, int64Vec([0]));
+        const [carryShape] = builder.createOp("Unsqueeze", [outTotal, axes0], {}, [
+            { type: DataType.INT64, shape: [1] },
+        ]);
+        const totalIters = mulMixed(builder, outTotal, cInPerGroup * kTotal, `cnd_tot_${op.id}`);
+        return { totalIters, carryShape, targetShape };
     }
 
     postProcess(op: OperationNode.Class, builder: GraphBuilder, loopOut: ValueNode): ValueNode {
         const ins = op.getInputs()!;
         if (ins.length < 3 || ins[2].id === "") return loopOut;
 
-        const xDims = toStaticShape(ins[0].shape);
-        const wDims = toStaticShape(ins[1].shape);
-        const { outDims } = this.resolvePadsAndOutDims(op, xDims, wDims);
-        const dtype = ins[0].literalType as DataType;
+        const { outDims, wDims } = this.resolveMixedBounds(op, builder, ins[0], `cnd_pp_${op.id}`);
+        const dtype = (ins[0].literalType as DataType | undefined) ?? DataType.FLOAT;
+        const isStatic = outDims.every((d) => typeof d === "number");
+        const knownOutShape = outDims.map((d) => (typeof d === "number" ? d : -1)) as KnownShape;
 
-        const outShapeConst = builder.createConstant(`cnd_outshape_${op.id}`, int64Vec(outDims));
-        const [reshaped] = builder.createOp("Reshape", [loopOut, outShapeConst], {}, [
-            { type: dtype, shape: outDims as KnownShape },
+        const outShapeNode: ConcreteValueNode = isStatic
+            ? builder.createConstant(`cnd_outshape_${op.id}`, int64Vec(outDims as number[]))
+            : packShapeVector(builder, outDims, `cnd_outshape_${op.id}`);
+        const [reshaped] = builder.createOp("Reshape", [loopOut, outShapeNode], {}, [
+            { type: dtype, shape: knownOutShape },
         ]);
 
-        const biasShape = [1, outDims[1], ...new Array<number>(outDims.length - 2).fill(1)];
+        const biasShape = [1, wDims[0], ...new Array<number>(outDims.length - 2).fill(1)];
         const biasShapeConst = builder.createConstant(`cnd_bshape_${op.id}`, int64Vec(biasShape));
         const [biasBcast] = builder.createOp("Reshape", [ins[2], biasShapeConst], {}, [
             { type: dtype, shape: biasShape as KnownShape },
         ]);
 
         const [added] = builder.createOp("Add", [reshaped, biasBcast], {}, [
-            { type: dtype, shape: outDims as KnownShape },
+            { type: dtype, shape: knownOutShape },
         ]);
         const flatShape = builder.createConstant(
             `cnd_flat_${op.id}`,
-            int64Vec([outDims.reduce((a, b) => a * b, 1)]),
+            int64Vec(isStatic ? [(outDims as number[]).reduce((a, b) => a * b, 1)] : [-1]),
         );
         return builder.createOp("Reshape", [added, flatShape])[0];
     }
@@ -168,78 +214,76 @@ export class LowerConvNDRecipe implements LoopLoweringRecipe {
     ): RecipeApplyResult {
         const builder = new GraphBuilder(body, `cnd_${op.id}`);
         const ins = op.getInputs()!;
-        const xDims = toStaticShape(ins[0].shape);
-        const wDims = toStaticShape(ins[1].shape);
-        const dtype = ins[0].literalType as DataType;
+        const dtype = (ins[0].literalType as DataType | undefined) ?? DataType.FLOAT;
 
-        const spatialRank = xDims.length - 2;
-        const group = getIntAttr(op, "group", 1);
-        const strides = getIntsAttr(op, "strides", new Array<number>(spatialRank).fill(1));
-        const dilations = getIntsAttr(op, "dilations", new Array<number>(spatialRank).fill(1));
-        const { pads, outDims } = this.resolvePadsAndOutDims(op, xDims, wDims);
+        const canHoistX =
+            loopCtx !== undefined &&
+            !valueMap.has(ins[0].id) &&
+            loopCtx.outerBuilder.graph.hasNode(ins[0].id);
+        const canHoistW =
+            loopCtx !== undefined &&
+            !valueMap.has(ins[1].id) &&
+            loopCtx.outerBuilder.graph.hasNode(ins[1].id);
 
+        const rawX = canHoistX
+            ? ins[0]
+            : resolveRecipeInput(
+                  builder,
+                  ins[0],
+                  valueMap,
+                  iter,
+                  axes,
+                  outShape,
+                  false,
+                  false,
+                  targetShapeNode,
+                  loopCtx,
+              );
+        const rawW = canHoistW
+            ? ins[1]
+            : resolveRecipeInput(
+                  builder,
+                  ins[1],
+                  valueMap,
+                  iter,
+                  axes,
+                  outShape,
+                  false,
+                  false,
+                  targetShapeNode,
+                  loopCtx,
+              );
+
+        const dimBuilder = canHoistX ? loopCtx!.outerBuilder : builder;
+        const { dimsX, wDims, pHeads, outDims, strides, dilations, group } =
+            this.resolveMixedBounds(op, dimBuilder, rawX, `cnd_a_${op.id}`);
+
+        const spatialRank = wDims.length - 2;
         const cInPerGroup = wDims[1];
         const cOutPerGroup = Math.floor(wDims[0] / group);
         const kernelDims = wDims.slice(2);
 
-        // Iteration space: [N, G, cOutG, ...outSpatial, cInG, ...kernelDims]
-        const iterDims = [
-            outDims[0],
-            group,
-            cOutPerGroup,
-            ...outDims.slice(2),
-            cInPerGroup,
-            ...kernelDims,
-        ];
-
-        const xStrides = computeStrides(xDims);
+        const xStridesRaw = buildMixedStrides(dimBuilder, dimsX);
         const wStrides = computeStrides(wDims);
-        const outStrides = computeStrides(outDims);
+        const outStridesRaw = buildMixedStrides(dimBuilder, outDims);
 
-        const rawX = resolveRecipeInput(
-            builder,
-            ins[0],
-            valueMap,
-            iter,
-            axes,
-            outShape,
-            false,
-            false,
-            targetShapeNode,
-            loopCtx,
-        );
-        const rawW = resolveRecipeInput(
-            builder,
-            ins[1],
-            valueMap,
-            iter,
-            axes,
-            outShape,
-            false,
-            false,
-            targetShapeNode,
-            loopCtx,
-        );
-        const flatX = ensureFlatInput(builder, rawX);
-        const flatW = ensureFlatInput(builder, rawW);
-
-        const outPtrStrides = [
-            outStrides[0],
-            cOutPerGroup * outStrides[1],
-            outStrides[1],
-            ...outStrides.slice(2),
+        const outPtrStridesRaw: (number | ConcreteValueNode)[] = [
+            outStridesRaw[0],
+            mulMixed(dimBuilder, cOutPerGroup, outStridesRaw[1], `cnd_ogs_${op.id}`),
+            outStridesRaw[1],
+            ...outStridesRaw.slice(2),
             0,
             ...new Array<number>(spatialRank).fill(0),
         ];
-        const xBaseStrides = [
-            xStrides[0],
-            cInPerGroup * xStrides[1],
+        const xBaseStridesRaw: (number | ConcreteValueNode)[] = [
+            xStridesRaw[0],
+            mulMixed(dimBuilder, cInPerGroup, xStridesRaw[1], `cnd_xgs_${op.id}`),
             0,
             ...new Array<number>(spatialRank).fill(0),
-            xStrides[1],
+            xStridesRaw[1],
             ...new Array<number>(spatialRank).fill(0),
         ];
-        const wPtrStrides = [
+        const wPtrStrides: number[] = [
             0,
             cOutPerGroup * wStrides[0],
             wStrides[0],
@@ -247,6 +291,30 @@ export class LowerConvNDRecipe implements LoopLoweringRecipe {
             wStrides[1],
             ...wStrides.slice(2),
         ];
+
+        const dimsXCap = captureMixedList(builder, dimsX);
+        const pHeadsCap = captureMixedList(builder, pHeads);
+        const outDimsCap = captureMixedList(builder, outDims);
+        const xStridesCap = captureMixedList(builder, xStridesRaw);
+        const outPtrStrides = captureMixedList(builder, outPtrStridesRaw);
+        const xBaseStrides = captureMixedList(builder, xBaseStridesRaw);
+
+        // Iteration space: [N, G, cOutG, ...outSpatial, cInG, ...kernelDims]
+        const iterDims: (number | ConcreteValueNode)[] = [
+            outDimsCap[0],
+            group,
+            cOutPerGroup,
+            ...outDimsCap.slice(2),
+            cInPerGroup,
+            ...kernelDims,
+        ];
+
+        const flatX = canHoistX
+            ? ensureInnerValueNode(builder, ensureFlatInput(loopCtx!.outerBuilder, rawX))
+            : ensureFlatInput(builder, rawX);
+        const flatW = canHoistW
+            ? ensureInnerValueNode(builder, ensureFlatInput(loopCtx!.outerBuilder, rawW))
+            : ensureFlatInput(builder, rawW);
 
         let coords: ConcreteValueNode[];
         let flatOutIdx: ConcreteValueNode;
@@ -304,7 +372,7 @@ export class LowerConvNDRecipe implements LoopLoweringRecipe {
             const oCoord = coords[3 + d];
             const kCoord = coords[3 + spatialRank + 1 + d];
             const sVal = strides[d] ?? 1;
-            const pVal = pads[d] ?? 0;
+            const pVal = pHeadsCap[d] ?? 0;
             const dilVal = dilations[d] ?? 1;
 
             let inCoord: ConcreteValueNode =
@@ -325,32 +393,35 @@ export class LowerConvNDRecipe implements LoopLoweringRecipe {
 
             [inCoord] = builder.createOp("Add", [inCoord, kOff]);
             if (pVal !== 0) {
-                [inCoord] = builder.createOp("Sub", [
-                    inCoord,
-                    builder.createConstant(`cnd_p_${d}_${op.id}`, scalarInt64(pVal)),
-                ]);
+                const pNode =
+                    typeof pVal === "number"
+                        ? builder.createConstant(`cnd_p_${d}_${op.id}`, scalarInt64(pVal))
+                        : pVal;
+                [inCoord] = builder.createOp("Sub", [inCoord, pNode]);
             }
 
-            const dimConst = builder.createConstant(
-                `cnd_dim_${d}_${op.id}`,
-                scalarInt64(xDims[2 + d]),
-            );
+            const dimSpec = dimsXCap[2 + d];
+            const dimLimit =
+                typeof dimSpec === "number"
+                    ? builder.createConstant(`cnd_dim_${d}_${op.id}`, scalarInt64(dimSpec))
+                    : dimSpec;
             const [ltZero] = builder.createOp("Less", [inCoord, zeroI64]);
             const [geZero] = builder.createOp("Not", [ltZero]);
-            const [ltDim] = builder.createOp("Less", [inCoord, dimConst]);
+            const [ltDim] = builder.createOp("Less", [inCoord, dimLimit]);
             const [dimValid] = builder.createOp("And", [geZero, ltDim]);
             isValid = isValid ? builder.createOp("And", [isValid, dimValid])[0] : dimValid;
 
             const [safeCoord] = builder.createOp("Where", [dimValid, inCoord, zeroI64]);
-            const str = xStrides[2 + d];
-            const term =
-                str === 1
-                    ? safeCoord
-                    : builder.createOp("Mul", [
-                          safeCoord,
-                          builder.createConstant(`cnd_xstr_${d}_${op.id}`, scalarInt64(str)),
-                      ])[0];
-            [xIdx] = builder.createOp("Add", [xIdx, term]);
+            const str = xStridesCap[2 + d];
+            const term = mulMixed(builder, safeCoord, str, `cnd_xstr_${d}_${op.id}`);
+            if (typeof term !== "number") {
+                [xIdx] = builder.createOp("Add", [xIdx, term]);
+            } else if (term !== 0) {
+                [xIdx] = builder.createOp("Add", [
+                    xIdx,
+                    builder.createConstant(`cnd_xstrc_${d}_${op.id}`, scalarInt64(term)),
+                ]);
+            }
         }
 
         const xVal = gatherScalar(builder, flatX, xIdx);

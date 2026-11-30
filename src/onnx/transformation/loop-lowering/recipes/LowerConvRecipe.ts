@@ -8,7 +8,6 @@ import {
     getStringAttr,
     getIntAttr,
     makeTensorProto,
-    resolveAutoPads,
     scalarInt64,
     int64Vec,
     toStaticShape,
@@ -54,6 +53,8 @@ export class LowerConvRecipe implements LoopLoweringRecipe {
         "Loop",
         "Shape",
         "Pad",
+        "Concat",
+        "Max",
         "Reshape",
         "Gather",
         "ScatterElements",
@@ -75,12 +76,8 @@ export class LowerConvRecipe implements LoopLoweringRecipe {
         const inputs = op.getInputs();
         if (!inputs || inputs.length < 2) return false;
         if (inputs[0].shape.length !== 4 || inputs[1].shape.length !== 4) return false;
-
-        const autoPad = getStringAttr(op, "auto_pad", "NOTSET");
-        if (autoPad === "SAME_UPPER" || autoPad === "SAME_LOWER") {
-            const xDims = toStaticShape(inputs[0].shape);
-            if (xDims[2] <= 0 || xDims[3] <= 0) return false;
-        }
+        const wDims = toStaticShape(inputs[1].shape);
+        if (wDims[0] <= 0 || wDims[2] <= 0 || wDims[3] <= 0) return false;
         return true;
     }
 
@@ -228,82 +225,59 @@ export class LowerConvRecipe implements LoopLoweringRecipe {
             sW = strides[1] ?? 1;
         const dH = dilations[0] ?? 1,
             dW = dilations[1] ?? 1;
-        const kEffH = dH * (kH - 1) + 1;
-        const kEffW = dW * (kW - 1) + 1;
 
         const dimsX = extractMixedDims(dimBuilder, outerXRef, xShape, `conv_dx_${op.id}`);
         const dimsW = extractMixedDims(dimBuilder, inputs[1], wShape, `conv_dw_${op.id}`);
         const H = dimsX[2];
         const Win = dimsX[3];
 
-        // 3. Handle Padding logic
-        if (
-            (autoPad === "SAME_UPPER" || autoPad === "SAME_LOWER") &&
-            (typeof H !== "number" || typeof Win !== "number")
-        ) {
-            throw new Error(
-                "Dynamic spatial dimensions with auto_pad is not supported. Run CanonicalizePadPass first.",
-            );
-        }
-        const pads = resolveAutoPads(
+        // 3. Handle static & dynamic padding logic (NOTSET, VALID, SAME_UPPER, SAME_LOWER)
+        const { pHeads, pTails, outSpatial } = resolvePoolShapeAndPadsMixed(
             autoPad,
-            typeof H === "number" && typeof Win === "number" ? [H, Win] : [1, 1],
+            [H, Win],
             [kH, kW],
             [sH, sW],
             [dH, dW],
             explicitPads,
+            0,
+            dimBuilder,
+            `conv_pad_${op.id}`,
         );
-
-        const pT = pads[0] ?? 0,
-            pL = pads[1] ?? 0,
-            pB = pads[2] ?? 0,
-            pR = pads[3] ?? 0;
+        const pT = pHeads[0];
+        const pL = pHeads[1];
+        const pB = pTails[0];
+        const pR = pTails[1];
+        const padVals: (number | ConcreteValueNode)[] = [pT, pL, pB, pR];
+        const hasDynamicPad = padVals.some((p) => typeof p !== "number");
+        const needsPad = hasDynamicPad || padVals.some((p) => Number(p) !== 0);
 
         let paddedXSource = canHoistX ? outerXRef : X;
-        if (pads.some((p) => Number(p) !== 0)) {
+        if (needsPad) {
             const padBuilder = canHoistX ? loopCtx!.outerBuilder : builder;
-            const padsConst = padBuilder.createConstant(`pads_${op.id}`, {
-                dataType: DataType.INT64,
-                dims: [8],
-                int64Data: [0, 0, Number(pT), Number(pL), 0, 0, Number(pB), Number(pR)],
-            });
-            paddedXSource = padBuilder.createOp("Pad", [paddedXSource, padsConst])[0];
+            const padsTensor: ConcreteValueNode = hasDynamicPad
+                ? packShapeVector(padBuilder, [0, 0, pT, pL, 0, 0, pB, pR], `pads_vec_${op.id}`)
+                : padBuilder.createConstant(`pads_${op.id}`, {
+                      dataType: DataType.INT64,
+                      dims: [8],
+                      int64Data: [0, 0, Number(pT), Number(pL), 0, 0, Number(pB), Number(pR)],
+                  });
+            paddedXSource = padBuilder.createOp("Pad", [paddedXSource, padsTensor])[0];
         }
         const paddedX = canHoistX ? ensureInnerValueNode(builder, paddedXSource) : paddedXSource;
 
+        const padSumH = addMixed(dimBuilder, pT, pB, `conv_psh_${op.id}`);
+        const padSumW = addMixed(dimBuilder, pL, pR, `conv_psw_${op.id}`);
         const paddedDimsX = [
             dimsX[0],
             dimsX[1],
-            addMixed(dimBuilder, H, Number(pT) + Number(pB), `conv_ph_${op.id}`),
-            addMixed(dimBuilder, Win, Number(pL) + Number(pR), `conv_pw_${op.id}`),
+            addMixed(dimBuilder, H, padSumH, `conv_ph_${op.id}`),
+            addMixed(dimBuilder, Win, padSumW, `conv_pw_${op.id}`),
         ];
         const xStridesRaw = buildMixedStrides(dimBuilder, paddedDimsX);
         const wStridesRaw = buildMixedStrides(dimBuilder, dimsW);
 
-        const buildOutDim = (
-            dimIn: number | ConcreteValueNode,
-            pA: number,
-            pB_pad: number,
-            kEff: number,
-            stride: number,
-            tag: string,
-        ): number | ConcreteValueNode => {
-            if (typeof dimIn === "number") {
-                return Math.floor((dimIn + pA + pB_pad - kEff) / stride + 1);
-            }
-            const numOffset = dimBuilder.createConstant(
-                `${tag}_num_off`,
-                scalarInt64(pA + pB_pad - kEff),
-            );
-            const [numAdd] = dimBuilder.createOp("Add", [dimIn, numOffset]);
-            const strideConst = dimBuilder.createConstant(`${tag}_stride`, scalarInt64(stride));
-            const [divOut] = dimBuilder.createOp("Div", [numAdd, strideConst]);
-            const oneConst = dimBuilder.createConstant(`${tag}_one`, scalarInt64(1));
-            return dimBuilder.createOp("Add", [divOut, oneConst])[0];
-        };
-
-        const rawH_out = buildOutDim(H, pT, pB, kEffH, sH, `H_out_${op.id}`);
-        const rawW_out = buildOutDim(Win, pL, pR, kEffW, sW, `W_out_${op.id}`);
+        const rawH_out = outSpatial[0];
+        const rawW_out = outSpatial[1];
         const [N_batch, H_out, W_out, CperG_cap, xStrN, xStrC, xStrH, wStrM, wStrC] =
             captureMixedList(builder, [
                 dimsX[0],
