@@ -1,0 +1,304 @@
+import { describe, expect, it } from "vitest";
+import {
+    AttributeType,
+    BUILTIN_TARGET_PROFILES,
+    DataType,
+    GraphBuilder,
+    HistoryManager,
+    OnnxGraph,
+    OnnxGraphTransformer,
+    createGraph,
+    initializeSchemaRegistry,
+    makeTensorProto,
+    type RawOnnxModel,
+} from "../../../src/api.js";
+import { OnnxGraphExporter } from "../../../src/io/OnnxGraphExporter.js";
+import { AlgebraicSimplificationPass } from "../../../src/onnx/transformation/optimization/AlgebraicSimplificationPass.js";
+import { PostLoopLoweringPass } from "../../../src/onnx/transformation/loop-lowering/PostLoopLoweringPass.js";
+import { TrackedGraphBuilder } from "../../../src/onnx/transformation/tracking/TrackedGraphBuilder.js";
+import { IndexingMode } from "../../../src/DecompositionOptions.js";
+
+describe("Model Zoo regression fixes (Loader, Exporter, Dropout, If-branch PostLoop, Batch Removal)", () => {
+    initializeSchemaRegistry();
+
+    it("avoids ID collisions when tensor output names match numeric node indices", () => {
+        const raw: RawOnnxModel = {
+            irVersion: 7,
+            opsetImport: [{ domain: "", version: 12 }],
+            graph: {
+                name: "numeric_collision",
+                input: [
+                    {
+                        name: "x",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: { dim: [{ dimValue: 1 }, { dimValue: 4 }] },
+                            },
+                        },
+                    },
+                ],
+                output: [
+                    {
+                        name: "y",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: { dim: [{ dimValue: 1 }, { dimValue: 4 }] },
+                            },
+                        },
+                    },
+                ],
+                // Node #0 produces tensor named "1", which would collide with nodeIndex "1"
+                node: [
+                    { name: "", opType: "Relu", input: ["x"], output: ["1"] },
+                    { name: "", opType: "Relu", input: ["1"], output: ["y"] },
+                ],
+            },
+        };
+
+        const g = createGraph(raw);
+        expect(g.getOperationNodes().length).toBe(2);
+        expect(g.hasNode("1")).toBe(true);
+    });
+
+    it("decodes protobuf Buffer STRING attributes (e.g. auto_pad) and preserves TENSOR attributes on export", () => {
+        const raw: RawOnnxModel = {
+            irVersion: 7,
+            opsetImport: [{ domain: "", version: 18 }],
+            graph: {
+                name: "attr_roundtrip",
+                input: [
+                    {
+                        name: "x",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: {
+                                    dim: [
+                                        { dimValue: 1 },
+                                        { dimValue: 1 },
+                                        { dimValue: 4 },
+                                        { dimValue: 4 },
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                    {
+                        name: "s",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.INT64,
+                                shape: { dim: [{ dimValue: 1 }] },
+                            },
+                        },
+                    },
+                ],
+                output: [
+                    {
+                        name: "pool_out",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: {
+                                    dim: [
+                                        { dimValue: 1 },
+                                        { dimValue: 1 },
+                                        { dimValue: 2 },
+                                        { dimValue: 2 },
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                    {
+                        name: "cos_out",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.INT64,
+                                shape: { dim: [{ dimValue: 2 }] },
+                            },
+                        },
+                    },
+                ],
+                node: [
+                    {
+                        name: "pool0",
+                        opType: "MaxPool",
+                        input: ["x"],
+                        output: ["pool_out"],
+                        attribute: [
+                            { name: "kernel_shape", type: AttributeType.INTS, ints: [2, 2] },
+                            { name: "strides", type: AttributeType.INTS, ints: [2, 2] },
+                            {
+                                name: "auto_pad",
+                                type: AttributeType.STRING,
+                                s: Buffer.from("SAME_UPPER", "utf8") as unknown as string,
+                            },
+                        ],
+                    },
+                    {
+                        name: "cos0",
+                        opType: "ConstantOfShape",
+                        input: ["s"],
+                        output: ["cos_out"],
+                        attribute: [
+                            {
+                                name: "value",
+                                type: AttributeType.TENSOR,
+                                t: makeTensorProto(DataType.INT64, [1], [1]),
+                            },
+                        ],
+                    },
+                ],
+            },
+        };
+
+        const g = createGraph(raw);
+        const ops = g.getOperationNodes().toArray();
+        const poolOp = ops.find((o) => o.type === "MaxPool")!;
+        expect(poolOp.attributes["auto_pad"]).toBe("SAME_UPPER");
+
+        const exported = OnnxGraphExporter.exportToOnnxJson(g);
+        const expPool = exported.graph!.node!.find((n) => n.opType === "MaxPool")!;
+        const autoPadAttr = expPool.attribute!.find((a) => a.name === "auto_pad");
+        expect(autoPadAttr?.type).toBe(AttributeType.STRING);
+        expect(Buffer.from(autoPadAttr!.s!, "base64").toString("utf8")).toBe("SAME_UPPER");
+
+        const expCos = exported.graph!.node!.find((n) => n.opType === "ConstantOfShape")!;
+        const valAttr = expCos.attribute!.find((a) => a.name === "value");
+        expect(valAttr?.type).toBe(AttributeType.TENSOR);
+        expect(valAttr?.t?.dataType).toBe(DataType.INT64);
+    });
+
+    it("eliminates inference-mode Dropout (including unused mask) while preserving training_mode=true", () => {
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "drop");
+        const x = b.createTensor("X", DataType.FLOAT, [1, 4], "input");
+        const [r1] = b.createOp("Relu", [x]);
+        const ratio = b.createConstant("ratio", makeTensorProto(DataType.FLOAT, [], [0.5]));
+        const trainFalse = b.createConstant("tm_false", makeTensorProto(DataType.BOOL, [], [0]));
+        const [dOut] = b.createOp("Dropout", [r1, ratio, trainFalse], {}, [
+            { type: DataType.FLOAT, shape: [1, 4] },
+            { type: DataType.BOOL, shape: [1, 4] },
+        ]);
+        const [finalOut] = b.createOp("Relu", [dOut]);
+        g.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === finalOut.id)
+            ?.setType("output");
+
+        const changed = new AlgebraicSimplificationPass().run(g);
+        expect(changed).toBe(true);
+        expect(
+            g
+                .getOperationNodes()
+                .toArray()
+                .some((o) => o.type === "Dropout"),
+        ).toBe(false);
+
+        // training_mode=true must NOT be eliminated
+        const gTrain = OnnxGraph.create();
+        const bt = new GraphBuilder(gTrain, "drop_train");
+        const xt = bt.createTensor("X", DataType.FLOAT, [1, 4], "input");
+        const rt = bt.createConstant("ratio", makeTensorProto(DataType.FLOAT, [], [0.5]));
+        const trainTrue = bt.createConstant("tm_true", makeTensorProto(DataType.BOOL, [], [1]));
+        const [dtOut] = bt.createOp("Dropout", [xt, rt, trainTrue]);
+        bt.createOp("Relu", [dtOut]);
+        new AlgebraicSimplificationPass().run(gTrain);
+        expect(
+            gTrain
+                .getOperationNodes()
+                .toArray()
+                .some((o) => o.type === "Dropout"),
+        ).toBe(true);
+    });
+
+    it("recurses PostLoopLoweringPass into If subgraphs to lower zero-fill Expand nodes", () => {
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "if_root");
+        const cond = b.createTensor("cond", DataType.BOOL, [], "input");
+        const shape = b.createConstant("sh", makeTensorProto(DataType.INT64, [1], [4]));
+
+        const makeBranch = (tag: string): OnnxGraph.Class => {
+            const sg = OnnxGraph.create();
+            const sb = new GraphBuilder(sg, tag);
+            const zero = sb.createConstant("z", makeTensorProto(DataType.FLOAT, [1], [0]));
+            const sh = sb.createConstant("sh", makeTensorProto(DataType.INT64, [1], [4]));
+            const [expOut] = sb.createOp("Expand", [zero, sh], {}, [
+                { type: DataType.FLOAT, shape: [4] },
+            ]);
+            const [res] = sb.createOp("Relu", [expOut]);
+            sg.getTensorNodes()
+                .toArray()
+                .find((t) => t.id === res.id)
+                ?.setType("output");
+            return sg;
+        };
+
+        const thenG = makeBranch("then");
+        const elseG = makeBranch("else");
+        const [ifOut] = b.createOp(
+            "If",
+            [cond],
+            {},
+            [{ type: DataType.FLOAT, shape: [4] }],
+            [thenG, elseG],
+        );
+        g.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === ifOut.id)
+            ?.setType("output");
+        expect(shape.id).toBeDefined();
+
+        const hm = new HistoryManager(g);
+        const pass = new PostLoopLoweringPass({
+            loopLowering: true,
+            coalesce: true,
+            fuse: true,
+            indexingMode: IndexingMode.Pointer,
+            useScanOutputs: false,
+            fuseMultiOutput: false,
+            targetProfile: BUILTIN_TARGET_PROFILES["scalar-cgra"],
+        });
+        expect(pass.run(g, hm)).toBe(true);
+        for (const sg of [thenG, elseG]) {
+            const types = sg
+                .getOperationNodes()
+                .toArray()
+                .map((o) => o.type);
+            expect(types).not.toContain("Expand");
+            expect(types).toContain("ConstantOfShape");
+        }
+    });
+
+    it("supports batch TrackedGraphBuilder.removeNodes with exact undo restoration", () => {
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "batch");
+        const x = b.createTensor("X", DataType.FLOAT, [2], "input");
+        const [r1] = b.createOp("Relu", [x]);
+        const [r2] = b.createOp("Relu", [r1]);
+        g.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === r2.id)
+            ?.setType("output");
+        const opsBefore = g.getOperationNodes().toArray();
+        expect(opsBefore.length).toBe(2);
+
+        const hm = new HistoryManager(g);
+        const tb = new TrackedGraphBuilder(g, "batch_rem", "Remove both Relus", "batch");
+        tb.removeNodes(opsBefore);
+        hm.pushPatch(tb.commitPatch({ passName: "TestBatch" }));
+        expect(g.getOperationNodes().length).toBe(0);
+
+        hm.undo();
+        expect(g.getOperationNodes().length).toBe(2);
+
+        // Also ensure OnnxGraphTransformer smoke compiles cleanly after batch changes
+        new OnnxGraphTransformer({
+            targetProfile: BUILTIN_TARGET_PROFILES["scalar-cgra"],
+        }).apply(g, false);
+        expect(g.getOperationNodes().length).toBeGreaterThan(0);
+    });
+});

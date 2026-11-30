@@ -25,6 +25,18 @@ namespace OnnxGraph {
         D extends Data = Data,
         S extends ScratchData = ScratchData,
     > extends BaseGraph.Class<D, S> {
+        private _topologyAddVersion = 0;
+
+        /** Monotonic counter incremented on every `addNode` call (O(1) cache validation). */
+        get topologyAddVersion(): number {
+            return this._topologyAddVersion;
+        }
+
+        override addNode(id?: string, parent?: BaseNode.Class): BaseNode.Class {
+            this._topologyAddVersion++;
+            return super.addNode(id, parent);
+        }
+
         /** Retrieves all nodes in the graph (Operation, Tensor, and Constant). */
         getNodes(): NodeCollection<BaseNode.Class> {
             return this.nodes;
@@ -69,10 +81,12 @@ namespace OnnxGraph {
             const source = this.getNodeById(sourceId);
             if (source === undefined) return undefined;
 
-            return source.outgoers
-                .filterIs(OnnxEdge)
-                .toArray()
-                .find((edge) => edge.target.id === targetId);
+            for (const edge of source.outgoers) {
+                if (edge.target.id === targetId && edge.is(OnnxEdge)) {
+                    return edge.as(OnnxEdge);
+                }
+            }
+            return undefined;
         }
 
         getOnnxEdgeById(edgeId: string): OnnxEdge.Class | undefined {

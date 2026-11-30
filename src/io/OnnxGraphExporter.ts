@@ -260,7 +260,15 @@ export class OnnxGraphExporter {
         const schema = OpRegistry.getInstance().get(opNode.type, effectiveOpset);
 
         for (const [name, value] of Object.entries(opNode.attributes)) {
-            if (typeof value === "object" && ("g" in value || "type" in value)) {
+            if (
+                typeof value === "object" &&
+                !(value instanceof Uint8Array) &&
+                !Array.isArray(value) &&
+                ("g" in value ||
+                    ("type" in value &&
+                        !("dataType" in value) &&
+                        (value as Record<string, unknown>)["type"] !== "Buffer"))
+            ) {
                 const valObj = value as Record<string, unknown>;
                 attrs.push({
                     name,
@@ -301,10 +309,15 @@ export class OnnxGraphExporter {
             } else if (typeof value === "string") {
                 attr.s = Buffer.from(value, "utf8").toString("base64");
                 attr.type = AttributeType.STRING;
+            } else if (value instanceof Uint8Array) {
+                attr.s = Buffer.from(value).toString("base64");
+                attr.type = AttributeType.STRING;
             } else if (
                 typeof value === "object" &&
-                "type" in value &&
-                (value as Record<string, unknown>)["type"] === "TENSOR"
+                (expectedType === AttributeType.TENSOR ||
+                    "dataType" in value ||
+                    "dims" in value ||
+                    "rawData" in value)
             ) {
                 attr.t = OnnxGraphExporter.sanitizeTensor(value as Partial<TensorProto>);
                 attr.type = AttributeType.TENSOR;

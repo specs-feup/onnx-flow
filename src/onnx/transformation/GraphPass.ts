@@ -1,4 +1,5 @@
 import type OnnxGraph from "../ir/OnnxGraph.js";
+import { getSubgraphMeta } from "../ir/GraphBuilder.js";
 import type { HistoryManager } from "./tracking/HistoryManager.js";
 
 /**
@@ -28,7 +29,10 @@ export abstract class BaseGraphPass implements GraphPass {
     /** Runs this pass recursively over every child region of operations in `graph`. */
     protected runOnRegions(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
         let changed = false;
-        for (const op of graph.getOperationNodes()) {
+        const meta = getSubgraphMeta(graph);
+        if (!meta.hasNestedRegions) return false;
+        for (const op of [...meta.regionOps]) {
+            if (!graph.hasNode(op.id)) continue;
             for (const region of op.regions) {
                 if (this.run(region, historyManager)) {
                     changed = true;

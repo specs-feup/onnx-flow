@@ -2,7 +2,7 @@ import type OnnxGraph from "../../ir/OnnxGraph.js";
 import ConstantNode from "../../ir/ConstantNode.js";
 import RegionArgumentNode from "../../ir/RegionArgumentNode.js";
 import TensorNode from "../../ir/TensorNode.js";
-import { GraphBuilder } from "../../ir/GraphBuilder.js";
+import { GraphBuilder, getSubgraphMeta } from "../../ir/GraphBuilder.js";
 import type { ValueNode } from "../../ir/OnnxTypes.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
@@ -16,11 +16,17 @@ export function collectCapturedIds(
     graph: OnnxGraph.Class,
     out: Set<string> = new Set<string>(),
 ): Set<string> {
-    for (const op of graph.getOperationNodes()) {
+    const meta = getSubgraphMeta(graph);
+    if (!meta.hasNestedRegions) return out;
+    for (const op of meta.regionOps) {
+        if (!graph.hasNode(op.id)) continue;
         for (const region of op.regions) {
-            for (const arg of region.getNodes().filterIs(RegionArgumentNode)) {
-                out.add(arg.id);
-                out.add(arg.originalName);
+            for (const node of region.nodes) {
+                if (node.is(RegionArgumentNode)) {
+                    const arg = node.as(RegionArgumentNode);
+                    out.add(arg.id);
+                    out.add(arg.originalName);
+                }
             }
             for (const innerOp of region.getOperationNodes()) {
                 for (const inp of innerOp.getInputs() ?? []) {

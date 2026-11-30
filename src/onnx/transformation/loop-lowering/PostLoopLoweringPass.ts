@@ -12,6 +12,8 @@ import {
     type TargetProfile,
 } from "../TargetProfile.js";
 import { readTensorData, toStaticShape } from "../../utils/index.js";
+import { getSubgraphMeta } from "../../ir/GraphBuilder.js";
+import inferShapes, { propagateToRegion } from "../../schema/InferShapes.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
 import { CanonicalizationPass } from "../canonicalization/CanonicalizationPass.js";
@@ -51,6 +53,38 @@ export class PostLoopLoweringPass implements GraphPass {
     constructor(private readonly options: PostLoopLoweringOptions) {}
 
     public run(graph: OnnxGraph.Class, historyManager: HistoryManager): boolean {
+        return this.runRecursive(graph, historyManager, 0);
+    }
+
+    private runRecursive(
+        graph: OnnxGraph.Class,
+        historyManager: HistoryManager,
+        depth: number,
+    ): boolean {
+        let changed = this.runOnSingleGraph(graph, historyManager);
+
+        if (depth < 8) {
+            const meta = getSubgraphMeta(graph);
+            if (meta.hasNestedRegions) {
+                for (const op of [...meta.regionOps]) {
+                    if (!graph.hasNode(op.id)) continue;
+                    if (op.getMetadata("scalarizedLoop") === true) continue;
+                    for (const region of op.regions) {
+                        propagateToRegion(graph, region);
+                        inferShapes(region);
+                        if (this.runRecursive(region, historyManager, depth + 1)) {
+                            changed = true;
+                            inferShapes(region);
+                        }
+                    }
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    private runOnSingleGraph(graph: OnnxGraph.Class, historyManager: HistoryManager): boolean {
         let changed = false;
 
         if (this.hasPostLoopTarget(graph)) {
@@ -183,8 +217,23 @@ export class PostLoopLoweringPass implements GraphPass {
     private lowerZeroFillExpands(graph: OnnxGraph.Class, historyManager: HistoryManager): boolean {
         let changed = false;
 
-        for (const op of graph.getOperationNodes().toArray()) {
-            if (!this.isZeroFillExpand(op)) continue;
+        const expandOps = graph
+            .getOperationNodes()
+            .toArray()
+            .filter((op) => this.isZeroFillExpand(op));
+        if (expandOps.length === 0) return false;
+
+        const tb = new TrackedGraphBuilder(
+            graph,
+            `PostLoopExpands`,
+            `Lower ${expandOps.length} zero-fill Expand ops to ConstantOfShape`,
+            "post_loop",
+        );
+        const deferredRemovals: (OperationNode.Class | ConcreteValueNode)[] = [];
+        const sourceNodeIds: string[] = [];
+        const sourceOpTypes: string[] = [];
+
+        for (const op of expandOps) {
             const ins = op.getInputs()!;
             const outs = op.getOutputs();
             if (outs.length === 0) continue;
@@ -196,12 +245,6 @@ export class PostLoopLoweringPass implements GraphPass {
                 DataType.FLOAT;
             const outShape = toStaticShape(out.shape) as KnownShape;
 
-            const tb = new TrackedGraphBuilder(
-                graph,
-                `PostLoopExpand_${op.id}`,
-                `Lower zero-fill Expand ${op.id} to ConstantOfShape`,
-                "post_loop",
-            );
             let rep: ConcreteValueNode = tb.createOp(
                 "ConstantOfShape",
                 [ins[1] as ConcreteValueNode],
@@ -211,16 +254,22 @@ export class PostLoopLoweringPass implements GraphPass {
             if (dt !== DataType.FLOAT) {
                 [rep] = tb.createOp("Cast", [rep], { to: dt }, [{ type: dt, shape: outShape }]);
             }
-            tb.replaceAllUsesWith(out, rep);
-            tb.removeNode(op);
+            tb.replaceAllUsesWith(out, rep, deferredRemovals);
+            deferredRemovals.push(op);
+            sourceNodeIds.push(op.id);
+            sourceOpTypes.push(op.type);
+            changed = true;
+        }
+
+        if (deferredRemovals.length > 0) {
+            tb.removeNodes(deferredRemovals);
             historyManager.pushPatch(
                 tb.commitPatch({
                     passName: this.name,
-                    sourceNodeIds: [op.id],
-                    sourceOpTypes: [op.type],
+                    sourceNodeIds,
+                    sourceOpTypes,
                 }),
             );
-            changed = true;
         }
 
         return changed;

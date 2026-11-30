@@ -1,3 +1,4 @@
+import type BaseNode from "@specs-feup/flow/graph/BaseNode";
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import type OperationNode from "../../ir/OperationNode.js";
 import ConstantNode from "../../ir/ConstantNode.js";
@@ -106,6 +107,10 @@ export class ConstantFoldingPass extends BaseGraphPass {
         // Single topological pass suffices: folding replaces ops with ConstantNodes
         // in producer-before-consumer order, so downstream ops immediately see folded inputs.
         const ops = topologicalSortOperationNodes(graph);
+        const batchMode = !this.trackHistory || historyManager === undefined;
+        const deferredRemovals: BaseNode.Class[] = [];
+        const orphanConstCandidates: ConstantNode.Class[] = [];
+
         for (const op of ops) {
             if (!graph.hasNode(op.id)) continue;
             const outputs = op.getOutputs();
@@ -131,20 +136,45 @@ export class ConstantFoldingPass extends BaseGraphPass {
                 historyManager,
             );
             const foldedConst = builder.createConstant(`folded_${opId}`, proto);
-            builder.replaceAllUsesWith(outTensor, foldedConst);
-            builder.removeNode(op);
-            if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
-                builder.removeNode(outTensor);
+            if (batchMode) {
+                builder.replaceAllUsesWith(outTensor, foldedConst, deferredRemovals);
+                deferredRemovals.push(op);
+                for (const inp of inputs) {
+                    if (inp.is(ConstantNode)) orphanConstCandidates.push(inp.as(ConstantNode));
+                }
+            } else {
+                builder.replaceAllUsesWith(outTensor, foldedConst);
+                builder.removeNode(op);
+                if (graph.hasNode(outTensor.id) && outTensor.outgoers.length === 0) {
+                    builder.removeNode(outTensor);
+                }
+                for (const inp of inputs) {
+                    cleanupOrphanConstant(inp, graph, capturedIds, builder);
+                }
+                commitOptimizationPatch(builder, historyManager, {
+                    passName: this.name,
+                    sourceNodeIds: [opId],
+                    sourceOpTypes: [opType],
+                });
             }
-            for (const inp of inputs) {
-                cleanupOrphanConstant(inp, graph, capturedIds, builder);
-            }
-            commitOptimizationPatch(builder, historyManager, {
-                passName: this.name,
-                sourceNodeIds: [opId],
-                sourceOpTypes: [opType],
-            });
             changed = true;
+        }
+
+        if (batchMode && deferredRemovals.length > 0) {
+            const batchBuilder = createOptimizationBuilder(
+                graph,
+                "ConstantFold_batch",
+                "Remove folded ops",
+                "cf",
+                false,
+            );
+            batchBuilder.removeNodes(deferredRemovals);
+            const deadConsts = orphanConstCandidates.filter(
+                (c) => graph.hasNode(c.id) && c.outgoers.length === 0 && !capturedIds.has(c.id),
+            );
+            if (deadConsts.length > 0) {
+                batchBuilder.removeNodes(deadConsts);
+            }
         }
 
         return changed;

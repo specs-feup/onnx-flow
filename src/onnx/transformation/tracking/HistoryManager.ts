@@ -4,6 +4,7 @@ import OperationNode from "../../ir/OperationNode.js";
 import {
     AddNodeAction,
     findNodeRecursively,
+    getPatchTargetGraph,
     UpdateNodeInputsAction,
     type MutationPatch,
 } from "./GraphActions.js";
@@ -370,8 +371,9 @@ export class HistoryManager {
                 touchedOpIds.add(action.nodeId);
             }
         }
+        const targetGraph = getPatchTargetGraph(patch);
         for (const id of touchedOpIds) {
-            const node = findNodeRecursively(this.graph, id);
+            const node = targetGraph?.getNodeById(id) ?? findNodeRecursively(this.graph, id);
             if (node !== undefined && node.is(OperationNode)) {
                 setNodeMetadataHistory(node.as(OperationNode), this.getNodeLineage(id));
             }

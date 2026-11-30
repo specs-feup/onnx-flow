@@ -1474,8 +1474,15 @@ const CASES: OpEquivalenceCase[] = [
     {
         name: "Erf",
         opType: "Erf",
-        feeds: [{ name: "X", dtype: "float32", shape: [4], init: [-0.5, -0.2, 0.2, 0.5] }],
-        tol: 5e-3,
+        feeds: [
+            {
+                name: "X",
+                dtype: "float32",
+                shape: [6],
+                init: [-5.0, -1.5, -0.2, 0.5, 2.0, 8.0],
+            },
+        ],
+        tol: 1e-4,
     },
     {
         name: "IsNaN",

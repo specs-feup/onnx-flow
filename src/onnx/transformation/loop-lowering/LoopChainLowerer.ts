@@ -300,7 +300,17 @@ export class LoopChainLowerer {
             outerBuilder.replaceAllUsesWith(outT, finalOutput);
         }
 
-        chain.forEach((op) => outerBuilder.removeNode(op));
+        // Batch-remove the entire lowered chain (and any internal intermediate tensors that
+        // now have no external consumers) in a single Cytoscape pool update.
+        const toRemove: (OperationNode.Class | TensorNode.Class)[] = [...chain];
+        for (const op of chain) {
+            for (const t of op.getOutgoers.targets.filterIs(TensorNode)) {
+                if (!seenOutIds.has(t.id) && t.type === "intermediate") {
+                    toRemove.push(t);
+                }
+            }
+        }
+        outerBuilder.removeNodes(toRemove);
     }
 
     /**

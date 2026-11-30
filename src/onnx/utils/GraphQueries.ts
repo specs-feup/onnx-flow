@@ -162,9 +162,11 @@ export function topologicalSortOperationNodesSubset(
 
     const tensorProducers = new Map<string, OperationNode.Class>();
     for (const op of opNodes) {
-        const outTensors = op.getOutgoers.targets.filter((n) => n.is(TensorNode)).toArray();
-        for (const t of outTensors as TensorNode.Class[]) {
-            tensorProducers.set(t.id, op);
+        for (const edge of op.outgoers) {
+            const target = edge.target;
+            if (target.is(TensorNode)) {
+                tensorProducers.set(target.id, op);
+            }
         }
     }
 
@@ -214,26 +216,24 @@ export function topologicalSortOperationNodesSubset(
         const implicitPreds = extraDeps.get(node.id);
         if (implicitPreds) implicitPreds.forEach(visit);
 
-        const checkPred = (n: BaseNode.Class) => {
-            if (n.is(OperationNode)) {
-                const op = n.as(OperationNode);
-                for (const input of op.getInputs() ?? []) {
-                    if (input.is(TensorNode) && input.as(TensorNode).type === "intermediate") {
-                        checkPred(input);
-                    }
-                }
+        for (const input of node.getInputs() ?? []) {
+            const prod = tensorProducers.get(input.id);
+            if (prod !== undefined && prod.id !== node.id) {
+                visit(prod);
             }
-            const incomers = n.incomers.toArray();
-            for (const edge of incomers) {
-                const src = edge.source;
-                if (src.is(OperationNode)) visit(src.as(OperationNode));
-                else if (src.is(TensorNode) && src.as(TensorNode).type === "intermediate") {
-                    checkPred(src);
-                }
-            }
-        };
+        }
 
-        checkPred(node);
+        for (const edge of node.incomers) {
+            const src = edge.source;
+            if (src.is(OperationNode)) {
+                visit(src.as(OperationNode));
+            } else {
+                const prod = tensorProducers.get(src.id);
+                if (prod !== undefined && prod.id !== node.id) {
+                    visit(prod);
+                }
+            }
+        }
 
         temp.delete(node.id);
         visited.add(node.id);

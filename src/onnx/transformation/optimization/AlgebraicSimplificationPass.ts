@@ -74,6 +74,21 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
             for (const op of ops) {
                 if (!graph.hasNode(op.id)) continue;
                 const outputs = op.getOutputs();
+                if (op.type === "Dropout") {
+                    if (
+                        this.tryEliminateInferenceDropout(
+                            op,
+                            outputs,
+                            graph,
+                            capturedIds,
+                            historyManager,
+                        )
+                    ) {
+                        localChanged = true;
+                        globalChanged = true;
+                    }
+                    continue;
+                }
                 if (outputs.length !== 1) continue;
 
                 const outTensor = asRewritableIntermediate(outputs[0], capturedIds);
@@ -87,6 +102,58 @@ export class AlgebraicSimplificationPass extends BaseGraphPass {
         }
 
         return globalChanged;
+    }
+
+    /**
+     * Eliminates inference-mode `Dropout(data, [ratio], [training_mode]) -> (output, [mask])`
+     * when `training_mode` is absent or statically false (`0`) and any optional `mask` output
+     * has no live consumers.
+     */
+    private tryEliminateInferenceDropout(
+        op: OperationNode.Class,
+        outputs: ValueNode[],
+        graph: OnnxGraph.Class,
+        capturedIds: Set<string>,
+        historyManager?: HistoryManager,
+    ): boolean {
+        if (outputs.length < 1 || outputs.length > 2) return false;
+        const inputs = op.getInputs() ?? [];
+        if (inputs.length < 1) return false;
+
+        // If training_mode (3rd input) is provided, only elide when statically false (0).
+        if (inputs.length >= 3) {
+            const tm = inputs[2];
+            if (!tm.is(ConstantNode)) return false;
+            const vals = readTensorData(tm);
+            if (vals === undefined || vals.length === 0 || vals.some((v) => v !== 0)) {
+                return false;
+            }
+        }
+
+        const outTensor = asRewritableIntermediate(outputs[0], capturedIds);
+        if (outTensor === undefined || outTensor.outgoers.length === 0) return false;
+
+        const maskOut = outputs.length === 2 ? outputs[1] : undefined;
+        if (maskOut !== undefined) {
+            const deadMask = asRewritableIntermediate(maskOut, capturedIds);
+            if (deadMask === undefined || deadMask.outgoers.length > 0) return false;
+        }
+
+        const dataIn = inputs[0];
+        if (!graph.hasNode(dataIn.id) || dataIn.is(RegionArgumentNode)) return false;
+
+        const builder = createOptimizationBuilder(
+            graph,
+            `AlgDropout_${op.id}`,
+            `Eliminate inference-mode Dropout '${op.id}'`,
+            `alg_drop_${op.id}`,
+            this.trackHistory,
+            historyManager,
+        );
+        if (maskOut !== undefined && graph.hasNode(maskOut.id)) {
+            builder.removeNode(maskOut);
+        }
+        return this.bypassWith(op, outTensor, dataIn, graph, capturedIds, historyManager, builder);
     }
 
     private bypassWith(

@@ -1,4 +1,5 @@
 import type OnnxGraph from "../../ir/OnnxGraph.js";
+import { getSubgraphMeta } from "../../ir/GraphBuilder.js";
 import type BaseNode from "@specs-feup/flow/graph/BaseNode";
 import OnnxEdge from "../../ir/OnnxEdge.js";
 import OperationNode from "../../ir/OperationNode.js";
@@ -195,13 +196,28 @@ export class RemoveNodeAction implements GraphAction {
 export function findNodeRecursively(g: OnnxGraph.Class, id: string): BaseNode.Class | undefined {
     let n = g.getNodeById(id);
     if (n) return n;
-    for (const op of g.getOperationNodes().toArray()) {
+    const meta = getSubgraphMeta(g);
+    if (!meta.hasNestedRegions) return undefined;
+    for (const op of meta.regionOps) {
+        if (!g.hasNode(op.id)) continue;
         for (const sub of op.regions) {
             n = findNodeRecursively(sub as OnnxGraph.Class, id);
             if (n) return n;
         }
     }
     return undefined;
+}
+
+const patchTargetGraphs = new WeakMap<MutationPatch, OnnxGraph.Class>();
+
+/** Associates a `MutationPatch` with the exact graph/region it mutated (without affecting JSON serialization). */
+export function setPatchTargetGraph(patch: MutationPatch, graph: OnnxGraph.Class): void {
+    patchTargetGraphs.set(patch, graph);
+}
+
+/** Returns the direct graph/region mutated by `patch`, if recorded. */
+export function getPatchTargetGraph(patch: MutationPatch): OnnxGraph.Class | undefined {
+    return patchTargetGraphs.get(patch);
 }
 
 export class UpdateNodeInputsAction implements GraphAction {

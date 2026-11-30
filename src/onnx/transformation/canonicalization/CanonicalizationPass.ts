@@ -1,6 +1,7 @@
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import OperationNode from "../../ir/OperationNode.js";
 import TensorNode from "../../ir/TensorNode.js";
+import { getSubgraphMeta } from "../../ir/GraphBuilder.js";
 import type { GraphPass } from "../PassManager.js";
 import { DataType, type ValueNode } from "../../ir/OnnxTypes.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
@@ -136,40 +137,32 @@ export class CanonicalizationPass implements GraphPass {
     }
 
     public run(graph: OnnxGraph.Class, historyManager: HistoryManager): boolean {
+        return this.runImpl(graph, historyManager, this.options.regionOnly === true);
+    }
+
+    private runImpl(
+        graph: OnnxGraph.Class,
+        historyManager: HistoryManager,
+        regionOnly: boolean,
+    ): boolean {
         let globalChanged = false;
 
         if (this.options.recurse === true) {
-            const innerPass = new CanonicalizationPass(this.customRecipes, {
-                ...(this.options.loopLowering !== undefined
-                    ? { loopLowering: this.options.loopLowering }
-                    : {}),
-                recurse: true,
-                regionOnly: false,
-                ...(this.options.scalar0DOnly !== undefined
-                    ? { scalar0DOnly: this.options.scalar0DOnly }
-                    : {}),
-                ...(this.options.schedule !== undefined ? { schedule: this.options.schedule } : {}),
-                ...(this.options.nativePrimitives !== undefined
-                    ? { nativePrimitives: this.options.nativePrimitives }
-                    : {}),
-                ...(this.options.targetProfile !== undefined
-                    ? { targetProfile: this.options.targetProfile }
-                    : {}),
-                ...(this.options.recipeFilter !== undefined
-                    ? { recipeFilter: this.options.recipeFilter }
-                    : {}),
-            });
-            for (const op of graph.getOperationNodes()) {
-                for (const region of op.regions) {
-                    assignRegionScopeTag(region, "canon");
-                    if (innerPass.run(region, historyManager)) {
-                        globalChanged = true;
+            const meta = getSubgraphMeta(graph);
+            if (meta.hasNestedRegions) {
+                for (const op of [...meta.regionOps]) {
+                    if (!graph.hasNode(op.id)) continue;
+                    for (const region of op.regions) {
+                        assignRegionScopeTag(region, "canon");
+                        if (this.runImpl(region, historyManager, false)) {
+                            globalChanged = true;
+                        }
                     }
                 }
             }
         }
 
-        if (this.options.regionOnly === true) {
+        if (regionOnly) {
             return globalChanged;
         }
 
@@ -192,24 +185,10 @@ export class CanonicalizationPass implements GraphPass {
             for (const op of ops) {
                 if (!graph.hasNode(op.id)) continue;
 
-                if (this.options.scalar0DOnly === true) {
-                    if (!isScalar0DOp(op)) continue;
-                    // Preserve integer index Mod arithmetic inside Loop bodies
-                    const dt = op.getInputs()?.[0]?.literalType as DataType | undefined;
-                    if (
-                        op.type === "Mod" &&
-                        (dt === DataType.INT64 ||
-                            dt === DataType.INT32 ||
-                            dt === DataType.INT16 ||
-                            dt === DataType.INT8 ||
-                            dt === DataType.UINT64 ||
-                            dt === DataType.UINT32 ||
-                            dt === DataType.UINT16 ||
-                            dt === DataType.UINT8)
-                    ) {
-                        continue;
-                    }
-                }
+                // Fast-path O(1) filter: skip ops with no registered canonicalization recipes
+                // before invoking any Cytoscape outgoer/shape queries.
+                const candidates = this.registry.get(op.type);
+                if (candidates === undefined) continue;
 
                 const stopPhase = lookupScheduleMap(this.options.schedule?.stopAt, op);
                 if (stopPhase === "none") continue;
@@ -234,10 +213,27 @@ export class CanonicalizationPass implements GraphPass {
                         continue;
                     }
                 }
-                if (preferredRecipe === undefined && this.shouldDeferToLoopLowering(op)) continue;
 
-                const candidates = this.registry.get(op.type);
-                if (candidates === undefined) continue;
+                if (this.options.scalar0DOnly === true) {
+                    // Preserve integer index Mod arithmetic inside Loop bodies
+                    const dt = op.getInputs()?.[0]?.literalType as DataType | undefined;
+                    if (
+                        op.type === "Mod" &&
+                        (dt === DataType.INT64 ||
+                            dt === DataType.INT32 ||
+                            dt === DataType.INT16 ||
+                            dt === DataType.INT8 ||
+                            dt === DataType.UINT64 ||
+                            dt === DataType.UINT32 ||
+                            dt === DataType.UINT16 ||
+                            dt === DataType.UINT8)
+                    ) {
+                        continue;
+                    }
+                    if (!isScalar0DOp(op)) continue;
+                }
+
+                if (preferredRecipe === undefined && this.shouldDeferToLoopLowering(op)) continue;
 
                 const recipeFilter = this.options.recipeFilter;
                 const isEligible = (c: DecompositionRecipe): boolean =>

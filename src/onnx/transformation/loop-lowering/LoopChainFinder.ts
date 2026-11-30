@@ -284,25 +284,36 @@ export class LoopChainFinder {
             forwardAdj.set(op.id, succs);
         }
 
+        const pos = new Map<string, number>();
+        ops.forEach((o, idx) => pos.set(o.id, idx));
+
         const isConvexCluster = (proposedSet: Set<string>): boolean => {
+            let maxPos = -1;
+            for (const opId of proposedSet) {
+                const p = pos.get(opId);
+                if (p !== undefined && p > maxPos) maxPos = p;
+            }
             const queue: OperationNode.Class[] = [];
+            let head = 0;
             const seen = new Set<string>();
             for (const opId of proposedSet) {
                 for (const succ of forwardAdj.get(opId) ?? []) {
-                    if (!proposedSet.has(succ.id) && !seen.has(succ.id)) {
-                        seen.add(succ.id);
-                        queue.push(succ);
-                    }
+                    if (proposedSet.has(succ.id) || seen.has(succ.id)) continue;
+                    const sp = pos.get(succ.id);
+                    if (sp !== undefined && sp > maxPos) continue;
+                    seen.add(succ.id);
+                    queue.push(succ);
                 }
             }
-            while (queue.length > 0) {
-                const curr = queue.shift()!;
+            while (head < queue.length) {
+                const curr = queue[head++];
                 for (const next of forwardAdj.get(curr.id) ?? []) {
                     if (proposedSet.has(next.id)) return false;
-                    if (!seen.has(next.id)) {
-                        seen.add(next.id);
-                        queue.push(next);
-                    }
+                    if (seen.has(next.id)) continue;
+                    const np = pos.get(next.id);
+                    if (np !== undefined && np > maxPos) continue;
+                    seen.add(next.id);
+                    queue.push(next);
                 }
             }
             return true;
@@ -422,10 +433,12 @@ export class LoopChainFinder {
                             }
                             if (!boundsCompatible(prod, root)) continue;
 
-                            const proposedSet = new Set(clusterSet);
-                            proposedSet.add(prod.id);
-                            for (const sib of outsideConsumers) proposedSet.add(sib.id);
-                            if (!isConvexCluster(proposedSet)) continue;
+                            if (outsideConsumers.length > 0) {
+                                const proposedSet = new Set(clusterSet);
+                                proposedSet.add(prod.id);
+                                for (const sib of outsideConsumers) proposedSet.add(sib.id);
+                                if (!isConvexCluster(proposedSet)) continue;
+                            }
 
                             visited.add(prod.id);
                             clusterSet.add(prod.id);
@@ -445,8 +458,6 @@ export class LoopChainFinder {
         }
 
         // Preserve topological execution order across clusters
-        const pos = new Map<string, number>();
-        ops.forEach((o, idx) => pos.set(o.id, idx));
         chains.sort(
             (a, b) => (pos.get(a[a.length - 1].id) ?? 0) - (pos.get(b[b.length - 1].id) ?? 0),
         );

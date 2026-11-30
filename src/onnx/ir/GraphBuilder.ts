@@ -32,39 +32,54 @@ const LOGICAL_BOOL_OPS = new Set([
 ]);
 
 /**
- * Cached structural metadata for a subgraph region, invalidated whenever its
- * node count changes or nodes are added/removed through `GraphBuilder`.
+ * Cached structural metadata for a subgraph region, validated in O(1) via
+ * `OnnxGraph.topologyAddVersion` and incrementally updated on `GraphBuilder.addNode`/`removeNode`
+ * so `replaceAllUsesWith` avoids O(N) full-graph scans per rewrite.
  */
 export interface SubgraphMeta {
-    nodeCount: number;
+    addVersion: number;
+    regionOps: OperationNode.Class[];
     hasNestedRegions: boolean;
+    renamedArgsByOriginalName: Map<string, RegionArgumentNode.Class[]>;
     hasRenamedArgs: boolean;
 }
 
 export const subgraphMetaCache = new WeakMap<OnnxGraph.Class, SubgraphMeta>();
 
-/** Returns cached region metadata to avoid redundant full scans during `replaceAllUsesWith`. */
+/** Returns cached region metadata in O(1) when the graph has not had untracked node additions. */
 export function getSubgraphMeta(g: OnnxGraph.Class): SubgraphMeta {
-    const nodeCount = g.nodes.length;
+    const addVersion = g.topologyAddVersion;
     const cached = subgraphMetaCache.get(g);
-    if (cached && cached.nodeCount === nodeCount) {
+    if (cached && cached.addVersion === addVersion) {
         return cached;
     }
-    let hasNestedRegions = false;
-    for (const op of g.getOperationNodes()) {
-        if (op.regions.length > 0) {
-            hasNestedRegions = true;
-            break;
+    const regionOps: OperationNode.Class[] = [];
+    const renamedArgsByOriginalName = new Map<string, RegionArgumentNode.Class[]>();
+    for (const node of g.nodes) {
+        if (node.is(OperationNode)) {
+            const op = node.as(OperationNode);
+            if (op.regions.length > 0) {
+                regionOps.push(op);
+            }
+        } else if (node.is(RegionArgumentNode)) {
+            const arg = node.as(RegionArgumentNode);
+            if (arg.id !== arg.originalName) {
+                let list = renamedArgsByOriginalName.get(arg.originalName);
+                if (list === undefined) {
+                    list = [];
+                    renamedArgsByOriginalName.set(arg.originalName, list);
+                }
+                list.push(arg);
+            }
         }
     }
-    let hasRenamedArgs = false;
-    for (const arg of g.getNodes().filterIs(RegionArgumentNode)) {
-        if (arg.id !== arg.originalName) {
-            hasRenamedArgs = true;
-            break;
-        }
-    }
-    const meta: SubgraphMeta = { nodeCount, hasNestedRegions, hasRenamedArgs };
+    const meta: SubgraphMeta = {
+        addVersion,
+        regionOps,
+        hasNestedRegions: regionOps.length > 0,
+        renamedArgsByOriginalName,
+        hasRenamedArgs: renamedArgsByOriginalName.size > 0,
+    };
     subgraphMetaCache.set(g, meta);
     return meta;
 }
@@ -90,10 +105,13 @@ export function getDirectReplaceSources(
         }
     }
     if (meta.hasRenamedArgs) {
-        for (const arg of g.getNodes().filterIs(RegionArgumentNode)) {
-            if (!seenIds.has(arg.id) && arg.originalName === oldNode.id) {
-                seenIds.add(arg.id);
-                matched.push(arg);
+        const renamed = meta.renamedArgsByOriginalName.get(oldNode.id);
+        if (renamed !== undefined) {
+            for (const arg of renamed) {
+                if (!seenIds.has(arg.id) && g.hasNode(arg.id)) {
+                    seenIds.add(arg.id);
+                    matched.push(arg);
+                }
             }
         }
     }
@@ -115,8 +133,33 @@ export class GraphBuilder {
         D extends BaseNode.Data,
         S extends BaseNode.ScratchData,
     >(nodeId: string, builder: Node.Builder<D, S>): T {
-        subgraphMetaCache.delete(this.graph);
-        return this.graph.addNode(nodeId).init(builder) as unknown as T;
+        const cached = subgraphMetaCache.get(this.graph);
+        const beforeVersion = this.graph.topologyAddVersion;
+        const created = this.graph.addNode(nodeId).init(builder);
+        if (cached !== undefined && cached.addVersion === beforeVersion) {
+            cached.addVersion = this.graph.topologyAddVersion;
+            if (created.is(OperationNode)) {
+                const op = created.as(OperationNode);
+                if (op.regions.length > 0) {
+                    cached.regionOps.push(op);
+                    cached.hasNestedRegions = true;
+                }
+            } else if (created.is(RegionArgumentNode)) {
+                const arg = created.as(RegionArgumentNode);
+                if (arg.id !== arg.originalName) {
+                    let list = cached.renamedArgsByOriginalName.get(arg.originalName);
+                    if (list === undefined) {
+                        list = [];
+                        cached.renamedArgsByOriginalName.set(arg.originalName, list);
+                    }
+                    list.push(arg);
+                    cached.hasRenamedArgs = true;
+                }
+            }
+        } else if (cached !== undefined) {
+            subgraphMetaCache.delete(this.graph);
+        }
+        return created as unknown as T;
     }
 
     /**
@@ -140,8 +183,65 @@ export class GraphBuilder {
      * Overridden by TrackedGraphBuilder to snapshot the node before destruction.
      */
     public removeNode(node: BaseNode.Class): void {
-        subgraphMetaCache.delete(this.graph);
-        node.remove();
+        this.removeNodes([node]);
+    }
+
+    /**
+     * Batch-removes multiple nodes (and all of their incident edges) in a single
+     * Cytoscape pool update — avoiding O(k * N) repeated element-pool rebuilds.
+     */
+    public removeNodes(nodes: readonly BaseNode.Class[]): void {
+        if (nodes.length === 0) return;
+        const cy = this.graph.toCy();
+        const batch = cy.collection();
+        const cached = subgraphMetaCache.get(this.graph);
+        const validCache =
+            cached !== undefined && cached.addVersion === this.graph.topologyAddVersion;
+        const removedRegionIds =
+            validCache && cached.hasNestedRegions ? new Set<string>() : undefined;
+        const removedRenamedIds =
+            validCache && cached.hasRenamedArgs ? new Set<string>() : undefined;
+
+        for (const node of nodes) {
+            if (!this.graph.hasNode(node.id)) continue;
+            if (
+                removedRegionIds !== undefined &&
+                node.is(OperationNode) &&
+                node.as(OperationNode).regions.length > 0
+            ) {
+                removedRegionIds.add(node.id);
+            }
+            if (
+                removedRenamedIds !== undefined &&
+                node.is(RegionArgumentNode) &&
+                node.id !== node.as(RegionArgumentNode).originalName
+            ) {
+                removedRenamedIds.add(node.id);
+            }
+            batch.merge(node.toCy());
+        }
+
+        if (batch.length > 0) {
+            batch.remove();
+        }
+
+        if (validCache) {
+            if (removedRegionIds !== undefined && removedRegionIds.size > 0) {
+                cached.regionOps = cached.regionOps.filter((o) => !removedRegionIds.has(o.id));
+                cached.hasNestedRegions = cached.regionOps.length > 0;
+            }
+            if (removedRenamedIds !== undefined && removedRenamedIds.size > 0) {
+                for (const [origName, list] of cached.renamedArgsByOriginalName.entries()) {
+                    const filtered = list.filter((a) => !removedRenamedIds.has(a.id));
+                    if (filtered.length > 0) {
+                        cached.renamedArgsByOriginalName.set(origName, filtered);
+                    } else {
+                        cached.renamedArgsByOriginalName.delete(origName);
+                    }
+                }
+                cached.hasRenamedArgs = cached.renamedArgsByOriginalName.size > 0;
+            }
+        }
     }
 
     /**
@@ -348,13 +448,23 @@ export class GraphBuilder {
 
     /**
      * Rewires all downstream consumers of `oldNode` to point to `newNode`.
-     * Automatically deletes `oldNode` if it becomes orphaned and is purely intermediate.
+     * Automatically deletes `oldNode` if it becomes orphaned and is purely intermediate
+     * (or pushes it into `deferredRemovals` when batch-deleting at the end of a pass).
      */
-    public replaceAllUsesWith(oldNode: ValueNode, newNode: ValueNode): void {
+    public replaceAllUsesWith(
+        oldNode: ValueNode,
+        newNode: ValueNode,
+        deferredRemovals?: BaseNode.Class[],
+    ): void {
         let isGraphOutput = false;
         if (oldNode.is(TensorNode) && oldNode.as(TensorNode).type === "output") {
             isGraphOutput = true;
         }
+        const canDeferOldNode =
+            deferredRemovals !== undefined &&
+            !isGraphOutput &&
+            ((oldNode.is(TensorNode) && oldNode.as(TensorNode).type === "intermediate") ||
+                oldNode.is(ConstantNode));
 
         // 1. Recursive helper to update uses inside the current graph AND subgraphs
         const ensureReplacementInGraph = (g: OnnxGraph.Class): ValueNode => {
@@ -424,11 +534,13 @@ export class GraphBuilder {
                     op.setInputs(updatedInputs);
 
                     // Disconnect old edges in g and wire replacement node
-                    for (const oldInp of matchedOldNodes) {
-                        const existingEdge = g.getEdge(oldInp.id, op.id);
-                        if (existingEdge) {
-                            if (g === this.graph) this.removeEdge(existingEdge);
-                            else existingEdge.remove();
+                    if (!(g === this.graph && canDeferOldNode)) {
+                        for (const oldInp of matchedOldNodes) {
+                            const existingEdge = g.getEdge(oldInp.id, op.id);
+                            if (existingEdge) {
+                                if (g === this.graph) this.removeEdge(existingEdge);
+                                else existingEdge.remove();
+                            }
                         }
                     }
 
@@ -445,18 +557,22 @@ export class GraphBuilder {
             }
 
             // Recursively update control-flow subgraphs only when they can reference oldNode or contain deeper regions
-            for (const op of g.getOperationNodes()) {
-                for (const sub of op.regions) {
-                    const subGraph = sub as OnnxGraph.Class;
-                    const subMeta = getSubgraphMeta(subGraph);
-                    if (
-                        !subMeta.hasNestedRegions &&
-                        !subMeta.hasRenamedArgs &&
-                        !subGraph.hasNode(oldNode.id)
-                    ) {
-                        continue;
+            const gMeta = getSubgraphMeta(g);
+            if (gMeta.hasNestedRegions) {
+                for (const op of gMeta.regionOps) {
+                    if (!g.hasNode(op.id)) continue;
+                    for (const sub of op.regions) {
+                        const subGraph = sub as OnnxGraph.Class;
+                        const subMeta = getSubgraphMeta(subGraph);
+                        if (
+                            !subMeta.hasNestedRegions &&
+                            !subGraph.hasNode(oldNode.id) &&
+                            !subMeta.renamedArgsByOriginalName.has(oldNode.id)
+                        ) {
+                            continue;
+                        }
+                        updateUsesInGraph(subGraph);
                     }
-                    updateUsesInGraph(subGraph);
                 }
             }
 
@@ -474,8 +590,20 @@ export class GraphBuilder {
         // Start recursive replacement
         updateUsesInGraph(this.graph);
 
-        // Disconnect any remaining outgoers manually
-        oldNode.outgoers.toArray().forEach((edge) => this.removeEdge(edge));
+        if (canDeferOldNode) {
+            deferredRemovals.push(oldNode);
+            return;
+        }
+
+        // Disconnect any remaining outgoers manually (skip individual edge removes when
+        // oldNode itself is about to be removed, since removeNode deletes incident edges in 1 batch)
+        const willRemoveOldNode =
+            !isGraphOutput &&
+            ((oldNode.is(TensorNode) && oldNode.as(TensorNode).type === "intermediate") ||
+                oldNode.is(ConstantNode));
+        if (!willRemoveOldNode) {
+            oldNode.outgoers.toArray().forEach((edge) => this.removeEdge(edge));
+        }
 
         // 2. Clean up or redirect
         if (isGraphOutput) {
@@ -496,15 +624,8 @@ export class GraphBuilder {
                 this.addEdge(newNode, idOp, newNode.literalType, newNode.shape);
                 this.addEdge(idOp, oldNode, oldNode.literalType, oldNode.shape);
             }
-        } else {
-            // Clean up orphaned intermediate node
-            if (oldNode.outgoers.length === 0) {
-                if (oldNode.is(TensorNode) && oldNode.as(TensorNode).type === "intermediate") {
-                    this.removeNode(oldNode);
-                } else if (oldNode.is(ConstantNode)) {
-                    this.removeNode(oldNode);
-                }
-            }
+        } else if (willRemoveOldNode) {
+            this.removeNode(oldNode);
         }
     }
 }

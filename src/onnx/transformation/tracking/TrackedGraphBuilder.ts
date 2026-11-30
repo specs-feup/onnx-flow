@@ -11,6 +11,7 @@ import {
     AddEdgeAction,
     RemoveEdgeAction,
     MutationPatch,
+    setPatchTargetGraph,
     UpdateNodeInputsAction,
 } from "./GraphActions.js";
 import { isOnnxNode, asOnnxNode } from "../../utils/index.js";
@@ -43,20 +44,55 @@ export class TrackedGraphBuilder extends GraphBuilder {
     }
 
     override removeNode(node: BaseNode.Class): void {
-        const connectedEdges = [...node.incomers.toArray(), ...node.outgoers.toArray()];
+        this.removeNodes([node]);
+    }
 
-        for (const edge of connectedEdges) {
-            if (edge.is(OnnxEdge)) {
-                this.removeEdge(edge.as(OnnxEdge));
+    override removeNodes(nodes: readonly BaseNode.Class[]): void {
+        const liveNodes: BaseNode.Class[] = [];
+        const seenNodeIds = new Set<string>();
+        const seenEdgeIds = new Set<string>();
+
+        for (const node of nodes) {
+            if (seenNodeIds.has(node.id) || !this.graph.hasNode(node.id)) continue;
+            seenNodeIds.add(node.id);
+            liveNodes.push(node);
+        }
+        if (liveNodes.length === 0) return;
+
+        // Record edge removals first so reverse undo restores all nodes before edges
+        for (const node of liveNodes) {
+            for (const edge of node.incomers) {
+                if (!seenEdgeIds.has(edge.id) && edge.is(OnnxEdge)) {
+                    seenEdgeIds.add(edge.id);
+                    const oe = edge.as(OnnxEdge);
+                    this.actions.push(
+                        new RemoveEdgeAction(oe.source.id, oe.target.id, oe.literalType, oe.shape),
+                    );
+                }
+            }
+            for (const edge of node.outgoers) {
+                if (!seenEdgeIds.has(edge.id) && edge.is(OnnxEdge)) {
+                    seenEdgeIds.add(edge.id);
+                    const oe = edge.as(OnnxEdge);
+                    this.actions.push(
+                        new RemoveEdgeAction(oe.source.id, oe.target.id, oe.literalType, oe.shape),
+                    );
+                }
             }
         }
 
-        const snapshot = this.cloneNodeState(node);
-        super.removeNode(node);
-        this.actions.push(new RemoveNodeAction(snapshot));
+        const snapshots = liveNodes.map((n) => this.cloneNodeState(n));
+        super.removeNodes(liveNodes);
+        for (const snapshot of snapshots) {
+            this.actions.push(new RemoveNodeAction(snapshot));
+        }
     }
 
-    override replaceAllUsesWith(oldNode: ValueNode, newNode: ValueNode): void {
+    override replaceAllUsesWith(
+        oldNode: ValueNode,
+        newNode: ValueNode,
+        deferredRemovals?: BaseNode.Class[],
+    ): void {
         const affectedOps: { op: OperationNode.Class; oldInputs: string[] }[] = [];
 
         const matchesOld = (input: ValueNode): boolean =>
@@ -82,18 +118,22 @@ export class TrackedGraphBuilder extends GraphBuilder {
                     });
                 }
             }
-            for (const op of g.getOperationNodes()) {
-                for (const sub of op.regions) {
-                    const subGraph = sub as OnnxGraph.Class;
-                    const subMeta = getSubgraphMeta(subGraph);
-                    if (
-                        !subMeta.hasNestedRegions &&
-                        !subMeta.hasRenamedArgs &&
-                        !subGraph.hasNode(oldNode.id)
-                    ) {
-                        continue;
+            const gMeta = getSubgraphMeta(g);
+            if (gMeta.hasNestedRegions) {
+                for (const op of gMeta.regionOps) {
+                    if (!g.hasNode(op.id)) continue;
+                    for (const sub of op.regions) {
+                        const subGraph = sub as OnnxGraph.Class;
+                        const subMeta = getSubgraphMeta(subGraph);
+                        if (
+                            !subMeta.hasNestedRegions &&
+                            !subGraph.hasNode(oldNode.id) &&
+                            !subMeta.renamedArgsByOriginalName.has(oldNode.id)
+                        ) {
+                            continue;
+                        }
+                        findAffected(subGraph);
                     }
-                    findAffected(subGraph);
                 }
             }
         };
@@ -104,7 +144,7 @@ export class TrackedGraphBuilder extends GraphBuilder {
             this.actions.push(new UpdateNodeInputsAction(op.id, oldInputs, newInputs));
         }
 
-        super.replaceAllUsesWith(oldNode, newNode);
+        super.replaceAllUsesWith(oldNode, newNode, deferredRemovals);
     }
 
     // --- EDGE INTERCEPTORS ---
@@ -143,6 +183,7 @@ export class TrackedGraphBuilder extends GraphBuilder {
             [...this.actions],
             meta,
         );
+        setPatchTargetGraph(patch, this.graph);
         this.actions = []; // Clear the buffer
         return patch;
     }

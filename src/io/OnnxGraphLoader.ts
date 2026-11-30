@@ -127,6 +127,22 @@ export class OnnxGraphLoader {
         }
     }
 
+    private static decodeAttrString(raw: unknown): string | undefined {
+        if (typeof raw === "string") return raw;
+        if (raw instanceof Uint8Array) return Buffer.from(raw).toString("utf8");
+        if (
+            raw !== null &&
+            typeof raw === "object" &&
+            "type" in raw &&
+            (raw as { type?: unknown }).type === "Buffer" &&
+            "data" in raw &&
+            Array.isArray((raw as { data?: unknown }).data)
+        ) {
+            return Buffer.from((raw as { data: number[] }).data).toString("utf8");
+        }
+        return undefined;
+    }
+
     private static parseStandardAttribute(attr: RawOnnxAttribute): unknown {
         switch (attr.type) {
             case AttributeType.FLOAT:
@@ -137,7 +153,12 @@ export class OnnxGraphLoader {
                 return Number(attr.i);
             case AttributeType.STRING:
             case "STRING":
-                return attr.s;
+                return OnnxGraphLoader.decodeAttrString(attr.s);
+            case AttributeType.STRINGS:
+            case "STRINGS":
+                return (attr.strings ?? [])
+                    .map((s) => OnnxGraphLoader.decodeAttrString(s))
+                    .filter((s): s is string => s !== undefined);
             case AttributeType.FLOATS:
             case "FLOATS":
                 return attr.floats!.map(Number);
@@ -253,8 +274,13 @@ export class OnnxGraphLoader {
                 );
 
                 const validOutputs = (node.output ?? []).filter((o: string) => o !== "");
+                const rawOpId = nodeIndex.toString();
+                const opId =
+                    graph.hasNode(rawOpId) || validOutputs.includes(rawOpId)
+                        ? uniq(graph, `op_${nodeIndex}`)
+                        : rawOpId;
                 builder.createOpWithExact(
-                    nodeIndex.toString(),
+                    opId,
                     node.opType!,
                     inputs,
                     validOutputs,
