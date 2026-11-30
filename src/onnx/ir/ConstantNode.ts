@@ -84,6 +84,12 @@ namespace ConstantNode {
         private metadata: AttributeMap;
 
         constructor(value: TensorProto, isInput: boolean = false, metadata: AttributeMap = {}) {
+            if (Array.isArray(value.dims)) {
+                value.dims = value.dims.map((d) => (typeof d === "number" ? d : Number(d)));
+            }
+            if (value.dataType !== undefined && typeof value.dataType !== "number") {
+                value.dataType = Number(value.dataType) as DataType;
+            }
             this.value = value;
             this.isInput = isInput;
             this.metadata = metadata;

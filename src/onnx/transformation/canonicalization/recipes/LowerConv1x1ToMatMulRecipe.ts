@@ -169,7 +169,10 @@ export class LowerConv1x1ToMatMulRecipe implements DecompositionRecipe {
             let nVecNode: ConcreteValueNode | undefined;
             let spatialVecNode: ConcreteValueNode | undefined;
 
-            if (!xDims.includes(-1)) {
+            if (spatialStatic) {
+                // When spatial dims are static (even with dynamic batch xDims[0] === -1),
+                // ONNX Reshape supports `-1` directly in the shape vector, avoiding
+                // Shape/Slice/ReduceProd/Concat overhead per pointwise Conv.
                 x3dShapeNode = builder.createConstant(
                     `c1x1_x3d_${op.id}`,
                     int64Vec([xDims[0], C, sProdStatic]),
@@ -213,7 +216,7 @@ export class LowerConv1x1ToMatMulRecipe implements DecompositionRecipe {
             ]);
 
             let outShapeNode: ConcreteValueNode;
-            if (!xDims.includes(-1)) {
+            if (spatialStatic) {
                 const finalDims = [xDims[0], M, ...xDims.slice(2)];
                 outShapeNode = builder.createConstant(`c1x1_osh_${op.id}`, int64Vec(finalDims));
             } else {

@@ -87,6 +87,13 @@ export class PostLoopLoweringPass implements GraphPass {
     private runOnSingleGraph(graph: OnnxGraph.Class, historyManager: HistoryManager): boolean {
         let changed = false;
 
+        // Lower zero-fill Expand(0, shape) carry allocations BEFORE canonicalization so
+        // LowerExpandRecipe does not rewrite them into tensor Add(ConstantOfShape, 0)
+        // ops that the subsequent LoopLoweringPass would then wrap in pointless Loops.
+        if (this.lowerZeroFillExpands(graph, historyManager)) {
+            changed = true;
+        }
+
         if (this.hasPostLoopTarget(graph)) {
             const canonPass = new CanonicalizationPass(undefined, {
                 loopLowering: this.options.loopLowering,
@@ -133,6 +140,7 @@ export class PostLoopLoweringPass implements GraphPass {
             }
         }
 
+        // Catch any new zero-fill Expand carry allocations emitted by the second loop pass.
         if (this.lowerZeroFillExpands(graph, historyManager)) {
             changed = true;
         }

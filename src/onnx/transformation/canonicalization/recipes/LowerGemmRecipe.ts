@@ -1,7 +1,7 @@
 import type OperationNode from "../../../ir/OperationNode.js";
 import type { GraphBuilder } from "../../../ir/GraphBuilder.js";
 import type { DecompositionRecipe } from "../../Recipe.js";
-import type { ConcreteValueNode } from "../../../ir/OnnxTypes.js";
+import type { ConcreteValueNode, KnownShape } from "../../../ir/OnnxTypes.js";
 import { DataType } from "../../../ir/OnnxTypes.js";
 import { getFloatAttr, getIntAttr, makeTensorProto } from "../../../utils/index.js";
 
@@ -45,20 +45,34 @@ export class LowerGemmRecipe implements DecompositionRecipe {
             B_in = builder.createOp("Transpose", [B_in], { perm: [1, 0] })[0];
         }
 
+        const yShape = Y.shape as KnownShape | undefined;
+        const outDtype: DataType = (Y.literalType as DataType | undefined) ?? dtypeLeft;
+        const finalExpected: { type: DataType; shape?: KnownShape }[] | undefined =
+            Array.isArray(yShape) && yShape.length > 0
+                ? [{ type: outDtype, shape: yShape }]
+                : undefined;
+        const hasBias = C !== undefined && beta !== 0.0;
+        const hasAlpha = alpha !== 1.0;
+
         // Base MatMul
-        let left = builder.createOp("MatMul", [A_in, B_in])[0];
+        let left = builder.createOp(
+            "MatMul",
+            [A_in, B_in],
+            {},
+            !hasAlpha && !hasBias ? finalExpected : undefined,
+        )[0];
 
         // Apply alpha scaling
-        if (alpha !== 1.0) {
+        if (hasAlpha) {
             const aC = builder.createConstant(
                 `Gemm_alpha_${op.id}`,
                 makeTensorProto(dtypeLeft, [], [alpha]),
             );
-            left = builder.createOp("Mul", [left, aC])[0];
+            left = builder.createOp("Mul", [left, aC], {}, !hasBias ? finalExpected : undefined)[0];
         }
 
         // Apply beta * C addition
-        if (C && beta !== 0.0) {
+        if (hasBias) {
             let cTerm = C;
             if (beta !== 1.0) {
                 const bC = builder.createConstant(
@@ -67,7 +81,7 @@ export class LowerGemmRecipe implements DecompositionRecipe {
                 );
                 cTerm = builder.createOp("Mul", [C, bC])[0];
             }
-            left = builder.createOp("Add", [left, cTerm])[0];
+            left = builder.createOp("Add", [left, cTerm], {}, finalExpected)[0];
         }
 
         // Safely replace Y and clean up

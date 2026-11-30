@@ -301,4 +301,152 @@ describe("Model Zoo regression fixes (Loader, Exporter, Dropout, If-branch PostL
         }).apply(g, false);
         expect(g.getOperationNodes().length).toBeGreaterThan(0);
     });
+
+    it("normalizes protobuf string TensorProto dims to numbers so Concat/Reshape/Gemm keep rank 2", () => {
+        const raw: RawOnnxModel = {
+            irVersion: 7,
+            opsetImport: [{ domain: "", version: 12 }],
+            graph: {
+                name: "string_dims_mobilenet",
+                input: [
+                    {
+                        name: "x",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: {
+                                    dim: [
+                                        { dimParam: "batch_size" },
+                                        { dimValue: 4 },
+                                        { dimValue: 1 },
+                                        { dimValue: 1 },
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                ],
+                output: [
+                    {
+                        name: "out",
+                        type: {
+                            tensorType: {
+                                elemType: DataType.FLOAT,
+                                shape: { dim: [{ dimParam: "batch_size" }, { dimValue: 2 }] },
+                            },
+                        },
+                    },
+                ],
+                initializer: [
+                    {
+                        name: "idx0",
+                        dataType: DataType.INT64,
+                        dims: [],
+                        int64Data: [0],
+                    },
+                    {
+                        name: "neg1",
+                        dataType: DataType.INT64,
+                        // protobufjs decodes repeated int64 dims as strings
+                        dims: ["1"] as unknown as number[],
+                        int64Data: [-1],
+                    },
+                    {
+                        name: "w",
+                        dataType: DataType.FLOAT,
+                        dims: ["2", "4"] as unknown as number[],
+                        floatData: [1, 0, 0, 0, 0, 1, 0, 0],
+                    },
+                    {
+                        name: "b",
+                        dataType: DataType.FLOAT,
+                        dims: ["2"] as unknown as number[],
+                        floatData: [0, 0],
+                    },
+                ],
+                node: [
+                    { name: "s", opType: "Shape", input: ["x"], output: ["sh"] },
+                    {
+                        name: "g",
+                        opType: "Gather",
+                        input: ["sh", "idx0"],
+                        output: ["n0"],
+                        attribute: [{ name: "axis", type: AttributeType.INT, i: 0 }],
+                    },
+                    {
+                        name: "u",
+                        opType: "Unsqueeze",
+                        input: ["n0"],
+                        output: ["n1"],
+                        attribute: [{ name: "axes", type: AttributeType.INTS, ints: [0] }],
+                    },
+                    {
+                        name: "c",
+                        opType: "Concat",
+                        input: ["n1", "neg1"],
+                        output: ["newsh"],
+                        attribute: [{ name: "axis", type: AttributeType.INT, i: 0 }],
+                    },
+                    { name: "r", opType: "Reshape", input: ["x", "newsh"], output: ["flat"] },
+                    {
+                        name: "gm",
+                        opType: "Gemm",
+                        input: ["flat", "w", "b"],
+                        output: ["out"],
+                        attribute: [{ name: "transB", type: AttributeType.INT, i: 1 }],
+                    },
+                ],
+            },
+        };
+
+        const g = createGraph(raw);
+        new OnnxGraphTransformer({
+            canonicalize: true,
+            loopLowering: false,
+            optimize: true,
+        }).apply(g);
+
+        const outTensor = g
+            .getTensorNodes()
+            .toArray()
+            .find((t) => t.type === "output");
+        expect(outTensor).toBeDefined();
+        expect(outTensor!.shape.length).toBe(2);
+    });
+
+    it("lowers dynamic-batch static-spatial 1x1 Conv without Slice/ReduceProd/Concat overhead", () => {
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "c1x1_dyn");
+        const x = b.createTensor("X", DataType.FLOAT, [-1, 4, 3, 3], "input");
+        const w = b.createConstant(
+            "W",
+            makeTensorProto(DataType.FLOAT, [8, 4, 1, 1], new Array(32).fill(0.1)),
+        );
+        const [y] = b.createOp(
+            "Conv",
+            [x, w],
+            { kernel_shape: [1, 1], strides: [1, 1], pads: [0, 0, 0, 0] },
+            [{ type: DataType.FLOAT, shape: [-1, 8, 3, 3] }],
+        );
+        g.getTensorNodes()
+            .toArray()
+            .find((t) => t.id === y.id)
+            ?.setType("output");
+
+        new OnnxGraphTransformer({
+            canonicalize: true,
+            loopLowering: false,
+            optimize: true,
+        }).apply(g);
+
+        const opTypes = g
+            .getOperationNodes()
+            .toArray()
+            .map((o) => o.type);
+        expect(opTypes).toContain("MatMul");
+        expect(opTypes).not.toContain("Slice");
+        expect(opTypes).not.toContain("ReduceProd");
+        expect(opTypes).not.toContain("Concat");
+        expect(opTypes).not.toContain("ScatterElements");
+    });
 });

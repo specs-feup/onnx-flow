@@ -166,8 +166,18 @@ export class OnnxGraphLoader {
             case "INTS":
                 return attr.ints!.map(Number);
             case AttributeType.TENSOR:
-            case "TENSOR":
-                return attr.t;
+            case "TENSOR": {
+                const t = attr.t;
+                if (t !== undefined) {
+                    if (Array.isArray(t.dims)) {
+                        t.dims = t.dims.map((d) => (typeof d === "number" ? d : Number(d)));
+                    }
+                    if (t.dataType !== undefined && typeof t.dataType !== "number") {
+                        t.dataType = Number(t.dataType) as DataType;
+                    }
+                }
+                return t;
+            }
             default:
                 return undefined;
         }
