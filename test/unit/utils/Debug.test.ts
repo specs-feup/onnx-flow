@@ -58,6 +58,7 @@ describe("Debug Utilities", () => {
                 undef: undefined,
                 big: 999999999999999n,
                 arr: [1, "two", false],
+                buf: Buffer.from([0, 0, 128, 63]),
                 nested: { key: "value" },
             };
 
@@ -74,6 +75,7 @@ describe("Debug Utilities", () => {
             expect(readBack.undef).toBeNull();
             expect(readBack.big).toBe(999999999999999);
             expect(readBack.arr).toEqual([1, "two", false]);
+            expect(readBack.buf).toEqual({ type: "Buffer", data: [0, 0, 128, 63] });
             expect(readBack.nested).toEqual({ key: "value" });
         } finally {
             if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

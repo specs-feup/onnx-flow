@@ -4,6 +4,11 @@ All notable changes to `@specs-feup/onnx-flow` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-11-30
+
+### Fixed
+- Updated streaming JSON writer `safeWriteJson()` in `src/onnx/utils/Debug.ts` to serialize `Buffer` / `Uint8Array` payloads as standard `{"type":"Buffer","data":[...]}` objects, fixing JSON-file round-trip `json2onnx` export in the CLI and integration tests.
+
 ## [1.1.2] - 2026-11-30
 
 ### Added

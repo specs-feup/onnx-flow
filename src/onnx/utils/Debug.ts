@@ -59,6 +59,15 @@ export function safeWriteJson(filePath: string, obj: unknown): void {
             return;
         }
 
+        if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+            write('{"type":"Buffer","data":[');
+            for (let i = 0; i < value.length; i++) {
+                if (i > 0) write(",");
+                write(String(value[i]));
+            }
+            write("]}");
+            return;
+        }
         if (Array.isArray(value)) {
             write("[");
             for (let i = 0; i < value.length; i++) {
