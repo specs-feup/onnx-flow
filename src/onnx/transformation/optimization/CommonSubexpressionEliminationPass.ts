@@ -1,7 +1,7 @@
 import type BaseNode from "@specs-feup/flow/graph/BaseNode";
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import type OperationNode from "../../ir/OperationNode.js";
-import type TensorNode from "../../ir/TensorNode.js";
+import TensorNode from "../../ir/TensorNode.js";
 import { topologicalSortOperationNodes } from "../../utils/index.js";
 import { BaseGraphPass } from "../GraphPass.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
@@ -61,6 +61,23 @@ export class CommonSubexpressionEliminationPass extends BaseGraphPass {
         const batchMode = !this.trackHistory || historyManager === undefined;
         const deferredRemovals: BaseNode.Class[] = [];
         const deferredIds = new Set<string>();
+
+        // Pre-seed seenExprs with pure non-Identity ops whose outputs are preserved
+        // (e.g. graph outputs or region captures). Two ops with identical keys are
+        // guaranteed independent siblings, so duplicate intermediates can safely reuse
+        // the graph-output tensor directly without extra Identity nodes or cycles.
+        for (const op of ops) {
+            if (!graph.hasNode(op.id)) continue;
+            if (NON_PURE_OR_CONTROL_OPS.has(op.type) || op.regions.length > 0) continue;
+            if (op.type === "Identity") continue;
+            const outputs = op.getOutputs();
+            if (outputs.length !== 1) continue;
+            if (asRewritableIntermediate(outputs[0], capturedIds) !== undefined) continue;
+            const preservedOut = outputs[0].tryAs(TensorNode);
+            if (preservedOut !== undefined) {
+                seenExprs.set(this.buildExpressionKey(op), preservedOut);
+            }
+        }
 
         for (const op of ops) {
             if (!graph.hasNode(op.id) || deferredIds.has(op.id)) continue;

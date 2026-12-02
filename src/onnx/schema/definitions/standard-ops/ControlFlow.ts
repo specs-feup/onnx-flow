@@ -1,8 +1,10 @@
 import { AttributeType, DataType } from "../../../ir/OnnxTypes.js";
+import ConstantNode from "../../../ir/ConstantNode.js";
+import OperationNode from "../../../ir/OperationNode.js";
 import type { OpSchema, TensorInfo } from "../../OpSchema.js";
 import { OpCategory, T_ANY } from "../../OpSchema.js";
 import { propagateToRegion } from "../../InferShapes.js";
-import { UNKNOWN_SHAPE } from "../../../../onnx/utils/index.js";
+import { readTensorData, UNKNOWN_SHAPE } from "../../../../onnx/utils/index.js";
 
 export const Loop: OpSchema = {
     opType: "Loop",
@@ -39,6 +41,27 @@ export const Loop: OpSchema = {
         inferSubgraphs!(body);
 
         const bodyOutputs = body.getOutputTensorNodes().toArray();
+        const condIn = bodyInputs.length > 1 ? bodyInputs[1] : undefined;
+        const condOut = bodyOutputs.length > 0 ? bodyOutputs[0] : undefined;
+        let isUnconditionalForLoop = false;
+        if (condOut !== undefined) {
+            const condProd = condOut.incomers.sources.filterIs(OperationNode).first();
+            if (condProd !== undefined && condProd.type === "Identity") {
+                const src = condProd.getInputs()?.[0];
+                if (src !== undefined && condIn !== undefined && src.id === condIn.id) {
+                    const outerCondVal = inputs[1]?.constantValue?.[0];
+                    isUnconditionalForLoop = outerCondVal === undefined || outerCondVal !== 0;
+                } else if (src !== undefined && src.is(ConstantNode)) {
+                    const cVals = readTensorData(src.as(ConstantNode));
+                    isUnconditionalForLoop =
+                        cVals !== undefined && cVals.length > 0 && cVals[0] !== 0;
+                }
+            } else if (condIn !== undefined && condOut.id === condIn.id) {
+                const outerCondVal = inputs[1]?.constantValue?.[0];
+                isUnconditionalForLoop = outerCondVal === undefined || outerCondVal !== 0;
+            }
+        }
+
         const results: TensorInfo[] = [];
 
         for (let i = 0; i < bodyOutputs.length - 1; i++) {
@@ -46,7 +69,9 @@ export const Loop: OpSchema = {
             if (i < inputs.length - 2) {
                 results.push({ shape: bOut.shape, dtype: bOut.literalType });
             } else {
-                const tripCnt = inputs[0]?.constantValue?.[0] ?? UNKNOWN_SHAPE[0];
+                const tripCnt = isUnconditionalForLoop
+                    ? (inputs[0]?.constantValue?.[0] ?? UNKNOWN_SHAPE[0])
+                    : UNKNOWN_SHAPE[0];
                 results.push({ shape: [tripCnt, ...bOut.shape], dtype: bOut.literalType });
             }
         }

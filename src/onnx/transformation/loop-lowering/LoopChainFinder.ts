@@ -374,11 +374,11 @@ export class LoopChainFinder {
                 grew = false;
                 for (const member of [...cluster]) {
                     const inTensors =
-                        member
-                            .getInputs()
-                            ?.filter(
-                                (n) => n.is(TensorNode) && n.as(TensorNode).type === "intermediate",
-                            ) ?? [];
+                        member.getInputs()?.filter((n) => {
+                            if (!n.is(TensorNode)) return false;
+                            const tt = n.as(TensorNode).type;
+                            return tt === "intermediate" || tt === "output";
+                        }) ?? [];
 
                     for (const t of inTensors) {
                         const producers = t.incomers.sources.filterIs(OperationNode).toArray();

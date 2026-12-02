@@ -24,6 +24,7 @@ import {
 import { buildForLoopRegion } from "./LoopBuilder.js";
 import { ensureInnerValueNode, getOrCreateIterationSpaceCounters } from "./RecipeUtils.js";
 import { getLoopSemanticMeta, setLoopSemanticMeta } from "./LoopSemanticMeta.js";
+import { collectCapturedIds } from "../optimization/OptimizationUtils.js";
 
 export interface VectorLoopLoweringOptions {
     /** SIMD / vector lane width `V` (must be an integer `> 1`). */
@@ -88,39 +89,77 @@ export class VectorLoopLoweringPass implements GraphPass {
         const V = this.vectorWidth;
 
         const topoOps = topologicalSortOperationNodes(graph);
+        const topoRank = new Map<string, number>();
+        topoOps.forEach((op, idx) => topoRank.set(op.id, idx));
+        const capturedIds = collectCapturedIds(graph);
         const consumed = new Set<string>();
         let changed = false;
 
-        for (const startOp of topoOps) {
-            if (!graph.hasNode(startOp.id) || consumed.has(startOp.id)) continue;
-            if (!this.isEligibleOp(startOp, registry, opset)) continue;
+        // Walk in reverse topological order so each unconsumed eligible sink grows a
+        // maximal single-output convex elementwise DAG (supporting diamonds like Relu
+        // = Where(Greater(x, 0), x, 0) and Swish = Mul(x, Sigmoid(x))) without cycles.
+        for (let idx = topoOps.length - 1; idx >= 0; idx--) {
+            const sinkOp = topoOps[idx];
+            if (!graph.hasNode(sinkOp.id) || consumed.has(sinkOp.id)) continue;
+            if (!this.isEligibleOp(sinkOp, registry, opset)) continue;
 
-            const outNode = startOp.getOutputs()[0];
+            const outNode = sinkOp.getOutputs()[0];
             const outDims = toStaticShape(outNode.shape);
             const totalElems = product(outDims);
 
-            // Build single-consumer fused chain of matching-shape eligible elementwise ops
-            const chain: OperationNode.Class[] = [startOp];
-            consumed.add(startOp.id);
+            const clusterSet = new Set<string>([sinkOp.id]);
+            const clusterOps: OperationNode.Class[] = [sinkOp];
 
             if (this.fuse) {
-                let curOut = outNode;
-                while (curOut.is(TensorNode) && curOut.as(TensorNode).type !== "output") {
-                    const consumers = curOut.outgoers.targets.filterIs(OperationNode).toArray();
-                    if (consumers.length !== 1) break;
-                    const nextOp = consumers[0];
-                    if (consumed.has(nextOp.id) || !graph.hasNode(nextOp.id)) break;
-                    if (!this.isEligibleOp(nextOp, registry, opset)) break;
-                    const nextOut = nextOp.getOutputs()[0];
-                    const nextDims = toStaticShape(nextOut.shape);
-                    if (!dimsEqual(nextDims, outDims)) break;
-                    chain.push(nextOp);
-                    consumed.add(nextOp.id);
-                    curOut = nextOut;
+                let expanded = true;
+                while (expanded) {
+                    expanded = false;
+                    for (const member of [...clusterOps]) {
+                        for (const inp of member.getInputs() ?? []) {
+                            if (!inp.is(TensorNode)) continue;
+                            const inpT = inp.as(TensorNode);
+                            if (inpT.type !== "intermediate" || capturedIds.has(inpT.id)) continue;
+
+                            const prod = inpT.incomers.sources.filterIs(OperationNode).first();
+                            if (prod === undefined) continue;
+                            if (
+                                clusterSet.has(prod.id) ||
+                                consumed.has(prod.id) ||
+                                !graph.hasNode(prod.id)
+                            ) {
+                                continue;
+                            }
+                            if (!this.isEligibleOp(prod, registry, opset)) continue;
+
+                            const prodOut = prod.getOutputs()[0];
+                            if (!dimsEqual(toStaticShape(prodOut.shape), outDims)) continue;
+
+                            // Convexity invariant: every consumer of prod's output must already be in clusterSet
+                            const consumers = inpT.outgoers.targets
+                                .filterIs(OperationNode)
+                                .toArray();
+                            if (
+                                consumers.length === 0 ||
+                                !consumers.every((c) => clusterSet.has(c.id))
+                            ) {
+                                continue;
+                            }
+
+                            clusterSet.add(prod.id);
+                            clusterOps.push(prod);
+                            expanded = true;
+                        }
+                    }
                 }
             }
 
-            if (this.lowerChain(graph, chain, outDims, totalElems, V, historyManager)) {
+            // Order cluster in topological order so producers precede consumers and sinkOp is last
+            clusterOps.sort((a, b) => (topoRank.get(a.id) ?? 0) - (topoRank.get(b.id) ?? 0));
+            for (const op of clusterOps) {
+                consumed.add(op.id);
+            }
+
+            if (this.lowerChain(graph, clusterOps, outDims, totalElems, V, historyManager)) {
                 changed = true;
             }
         }
