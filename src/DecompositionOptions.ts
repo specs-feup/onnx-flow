@@ -1,6 +1,7 @@
 import type { Schedule, ScheduleConfig } from "./onnx/transformation/schedule/Schedule.js";
 import type {
     BuiltinTargetProfileName,
+    PreferredLayout,
     TargetProfile,
 } from "./onnx/transformation/TargetProfile.js";
 import type { BaseRecipe } from "./onnx/transformation/Recipe.js";
@@ -201,6 +202,24 @@ export interface DecompositionOptions {
      * concrete shapes, or fallback dim) applied before canonicalization and loop lowering.
      */
     specializeShapes?: ShapeSpecializationOptions;
+
+    /**
+     * Optional 1D vector lane width `V` (`> 1`) for vector-level loop lowering
+     * (overrides `targetProfile.vectorWidth` when specified).
+     */
+    vectorWidth?: number;
+
+    /**
+     * Optional blocked matrix micro-kernel tile `[Tm, Tn, Tk]` for tiled `MatMul` lowering
+     * (overrides `targetProfile.matrixTile` when specified).
+     */
+    matrixTile?: readonly [number, number, number];
+
+    /**
+     * Optional preferred 4D tensor layout (`"NCHW"` or `"NHWC"`) applied by
+     * `LayoutLegalizationPass` (overrides `targetProfile.preferredLayout` when specified).
+     */
+    preferredLayout?: PreferredLayout;
 }
 
 /**

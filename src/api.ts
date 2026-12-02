@@ -86,6 +86,7 @@ export {
     isOpNativeForCanonicalization,
     isOpNativeForLoopLowering,
     type BuiltinTargetProfileName,
+    type PreferredLayout,
     type TargetProfile,
 } from "./onnx/transformation/TargetProfile.js";
 export * from "./onnx/transformation/Recipe.js";
@@ -113,6 +114,14 @@ export {
     type LoopTilingOptions,
 } from "./onnx/transformation/loop-lowering/LoopTilingPass.js";
 export {
+    MatrixTileLoweringPass,
+    type MatrixTileLoweringOptions,
+} from "./onnx/transformation/loop-lowering/MatrixTileLoweringPass.js";
+export {
+    VectorLoopLoweringPass,
+    type VectorLoopLoweringOptions,
+} from "./onnx/transformation/loop-lowering/VectorLoopLoweringPass.js";
+export {
     LoopFusionMatcher,
     LoopChainFinder,
     LoopChainLowerer,
@@ -129,6 +138,10 @@ export { ConstantFoldingPass } from "./onnx/transformation/optimization/Constant
 export { AlgebraicSimplificationPass } from "./onnx/transformation/optimization/AlgebraicSimplificationPass.js";
 export { CommonSubexpressionEliminationPass } from "./onnx/transformation/optimization/CommonSubexpressionEliminationPass.js";
 export { ConvBnFoldingPass } from "./onnx/transformation/optimization/ConvBnFoldingPass.js";
+export {
+    LayoutLegalizationPass,
+    type LayoutLegalizationOptions,
+} from "./onnx/transformation/optimization/LayoutLegalizationPass.js";
 export {
     SpecializeShapesPass,
     type ShapeSpecializationOptions,

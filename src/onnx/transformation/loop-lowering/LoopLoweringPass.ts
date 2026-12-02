@@ -108,7 +108,13 @@ export class LoopLoweringPass extends BaseGraphPass {
         const maxDepth = this.options.maxDepth ?? DEFAULT_MAX_RECURSION_DEPTH;
         if (this.options.recurse === true && depth < maxDepth) {
             for (const op of graph.getOperationNodes().toArray()) {
-                if (op.getMetadata("scalarizedLoop") === true) continue;
+                if (
+                    op.getMetadata("scalarizedLoop") === true ||
+                    op.getMetadata("vectorizedLoop") === true ||
+                    op.getMetadata("tiledMatrixLoop") === true
+                ) {
+                    continue;
+                }
                 for (const region of op.regions) {
                     assignRegionScopeTag(region, "ll");
                     propagateToRegion(graph, region);

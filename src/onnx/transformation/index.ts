@@ -7,7 +7,9 @@ import { CanonicalizationPass } from "./canonicalization/CanonicalizationPass.js
 import { InferShapesPass } from "./InferShapesPass.js";
 import { LoopLoweringPass } from "./loop-lowering/LoopLoweringPass.js";
 import { LoopTilingPass } from "./loop-lowering/LoopTilingPass.js";
+import { MatrixTileLoweringPass } from "./loop-lowering/MatrixTileLoweringPass.js";
 import { PostLoopLoweringPass } from "./loop-lowering/PostLoopLoweringPass.js";
+import { VectorLoopLoweringPass } from "./loop-lowering/VectorLoopLoweringPass.js";
 import transformForCgra from "../../../examples/cgra-decomposition-example/TransformForCgra.js";
 import { HistoryManager } from "./tracking/HistoryManager.js";
 import type {
@@ -26,6 +28,7 @@ import { ConstantFoldingPass } from "./optimization/ConstantFoldingPass.js";
 import { AlgebraicSimplificationPass } from "./optimization/AlgebraicSimplificationPass.js";
 import { CommonSubexpressionEliminationPass } from "./optimization/CommonSubexpressionEliminationPass.js";
 import { ConvBnFoldingPass } from "./optimization/ConvBnFoldingPass.js";
+import { LayoutLegalizationPass } from "./optimization/LayoutLegalizationPass.js";
 import {
     SpecializeShapesPass,
     type ShapeSpecializationOptions,
@@ -33,7 +36,7 @@ import {
 import { resolveScheduleConfig, type ScheduleConfig } from "./schedule/Schedule.js";
 import { CacheReadPass } from "./schedule/CacheReadPass.js";
 import { ScheduleLoopTransformsPass } from "./schedule/ScheduleLoopTransformsPass.js";
-import { resolveTargetProfile, type TargetProfile } from "./TargetProfile.js";
+import { resolveTargetProfile, type PreferredLayout, type TargetProfile } from "./TargetProfile.js";
 
 /** Thin pass wrapper around the standalone CGRA decomposition example. */
 class CgraDecompositionPass implements GraphPass {
@@ -87,6 +90,9 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
     private targetProfile?: TargetProfile | undefined;
     private recipeFilter?: RecipeFilterOptions | undefined;
     private specializeShapes?: ShapeSpecializationOptions | undefined;
+    private vectorWidth?: number | undefined;
+    private matrixTile?: readonly [number, number, number] | undefined;
+    private preferredLayout?: PreferredLayout | undefined;
 
     constructor(options: Partial<DecompositionOptions> = {}) {
         this.targetProfile = resolveTargetProfile(options.targetProfile);
@@ -116,6 +122,9 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
         this.scheduleConfig = resolveScheduleConfig(merged.schedule);
         this.recipeFilter = merged.recipeFilter;
         this.specializeShapes = merged.specializeShapes;
+        this.vectorWidth = merged.vectorWidth ?? this.targetProfile?.vectorWidth;
+        this.matrixTile = merged.matrixTile ?? this.targetProfile?.matrixTile;
+        this.preferredLayout = merged.preferredLayout ?? this.targetProfile?.preferredLayout;
     }
 
     /** Returns the resolved `TargetProfile`, if one was configured. */
@@ -199,6 +208,23 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
             pm.addPass(new ConvBnFoldingPass());
         }
 
+        // Pre-Phase 1b: Optional 4D spatial layout legalization (e.g. NCHW -> NHWC)
+        if (this.preferredLayout === "NHWC") {
+            pm.addPass(new LayoutLegalizationPass({ targetLayout: "NHWC" }));
+            if (this.optimizationOptions.constantFolding) {
+                pm.addPass(
+                    new ConstantFoldingPass(
+                        this.optimizationOptions.maxConstantFoldElements,
+                        this.optimizationOptions.trackHistory,
+                    ),
+                );
+            }
+            if (this.optimizationOptions.dce) {
+                pm.addPass(new DeadCodeEliminationPass(this.optimizationOptions.trackHistory));
+            }
+            pm.addPass(new InferShapesPass());
+        }
+
         // Phase 1: Normalization (Canonicalization)
         if (this.canonicalize) {
             pm.addPass(
@@ -234,6 +260,36 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
 
         // Phase 2: Loop Lowering, Post-Loop Lowering & Tiling
         if (this.loopLowering) {
+            if (this.matrixTile !== undefined) {
+                pm.addPass(
+                    new MatrixTileLoweringPass({
+                        matrixTile: this.matrixTile,
+                        indexingMode: this.indexingMode,
+                    }),
+                );
+                if (this.optimizationOptions.constantFolding) {
+                    pm.addPass(
+                        new ConstantFoldingPass(
+                            this.optimizationOptions.maxConstantFoldElements,
+                            this.optimizationOptions.trackHistory,
+                        ),
+                    );
+                }
+                pm.addPass(new InferShapesPass());
+            }
+
+            if (this.vectorWidth !== undefined && this.vectorWidth > 1) {
+                pm.addPass(
+                    new VectorLoopLoweringPass({
+                        vectorWidth: this.vectorWidth,
+                        fuse: this.fuse,
+                        indexingMode: this.indexingMode,
+                        ...(targetProfile !== undefined ? { targetProfile } : {}),
+                    }),
+                );
+                pm.addPass(new InferShapesPass());
+            }
+
             pm.addPass(
                 new LoopLoweringPass({
                     coalesce: this.coalesce,

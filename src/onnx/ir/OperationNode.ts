@@ -4,7 +4,7 @@ import type { EdgeCollection } from "@specs-feup/flow/graph/EdgeCollection";
 import OnnxEdge from "./OnnxEdge.js";
 import type OnnxGraph from "./OnnxGraph.js";
 import type { AttributeMap, AttributeValue, ValueNode } from "./OnnxTypes.js";
-import { isValueNode } from "../utils/index.js";
+import { asValueNode, isValueNode } from "../utils/index.js";
 import type { NodeSnapshot } from "../transformation/tracking/GraphActions.js";
 
 namespace OperationNode {
@@ -52,7 +52,7 @@ namespace OperationNode {
         }
 
         getOutputs(): ValueNode[] {
-            return this.outgoers.targets.toArray().filter(isValueNode);
+            return this.outgoers.targets.toArray().filter(isValueNode).map(asValueNode);
         }
 
         setInputs(inputs: ValueNode[]): void {

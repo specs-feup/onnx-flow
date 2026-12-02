@@ -79,7 +79,10 @@ export class PostLoopLoweringPass implements GraphPass {
                 for (const op of [...meta.regionOps]) {
                     if (!graph.hasNode(op.id)) continue;
                     if (op.getMetadata("scalarIntDivModLoop") === true) continue;
-                    const isScalarized = op.getMetadata("scalarizedLoop") === true;
+                    const isScalarized =
+                        op.getMetadata("scalarizedLoop") === true ||
+                        op.getMetadata("vectorizedLoop") === true ||
+                        op.getMetadata("tiledMatrixLoop") === true;
                     for (const region of op.regions) {
                         propagateToRegion(graph, region);
                         inferShapes(region);

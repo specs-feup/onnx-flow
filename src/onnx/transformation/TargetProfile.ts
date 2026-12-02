@@ -5,9 +5,12 @@ import { DataType } from "../ir/OnnxTypes.js";
 /** Built-in target hardware profile identifiers supported out of the box. */
 export type BuiltinTargetProfileName = "scalar-cgra" | "vector-dsp";
 
+/** Preferred 4D spatial tensor memory layout for hardware lowering. */
+export type PreferredLayout = "NCHW" | "NHWC";
+
 /**
  * Describes a target hardware architecture's native primitive set, optional
- * dtype/predicate constraints, and default compilation pipeline configuration.
+ * dtype/predicate constraints, granularity hints, and default compilation pipeline configuration.
  */
 export interface TargetProfile {
     /** Stable identifier for this target profile (e.g., `"scalar-cgra"`, `"vector-dsp"`). */
@@ -60,6 +63,26 @@ export interface TargetProfile {
      * Explicit options passed to `OnnxGraphTransformer` always take precedence.
      */
     readonly defaultOptions?: Partial<Omit<DecompositionOptions, "targetProfile">>;
+
+    /**
+     * Optional native 1D SIMD / vector lane width `V` (`> 1`).
+     * When set, eligible elementwise chains lower into `[V]` vector loops instead of 0D scalar loops.
+     */
+    readonly vectorWidth?: number;
+
+    /**
+     * Optional native matrix-multiply micro-kernel tile `[Tm, Tn, Tk]` (each `> 0`).
+     * When set, static `MatMul` ops lower into blocked tile loops whose inner kernel executes
+     * native `[Tm, Tk] × [Tk, Tn] → [Tm, Tn]` `MatMul` + `Add` accumulation.
+     */
+    readonly matrixTile?: readonly [number, number, number];
+
+    /**
+     * Optional preferred 4D spatial tensor layout (`"NCHW"` or `"NHWC"`).
+     * When `"NHWC"`, `LayoutLegalizationPass` converts layout-agnostic 4D ops and 1×1 Convs
+     * into channel-last layout so channel vectors and tiles are contiguous in memory.
+     */
+    readonly preferredLayout?: PreferredLayout;
 }
 
 /**
