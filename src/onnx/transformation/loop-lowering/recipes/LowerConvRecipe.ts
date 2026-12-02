@@ -421,7 +421,19 @@ export class LowerConvRecipe implements LoopLoweringRecipe {
             `conv_zacc_${op.id}`,
             makeTensorProto(dtype, [], [0]),
         );
-        const accIn = kLoop.loopCtx.addCarry(`conv_acc_${op.id}`, zeroOuterScalar, dtype, []);
+        const accIn = kLoop.loopCtx.addCarry(`conv_acc_${op.id}`, zeroOuterScalar, dtype, [], {
+            role: "scalar_reduction",
+            reductionKind: "add",
+        });
+        kLoop.loopCtx.setIterationAxes?.([
+            {
+                name: "c_in",
+                extent: typeof CperG_cap === "number" ? CperG_cap : CperG_cap.id,
+                kind: "reduction",
+            },
+            { name: "kh", extent: kH, kind: "reduction" },
+            { name: "kw", extent: kW, kind: "reduction" },
+        ]);
         const kbFlatX = ensureInnerValueNode(kb, flatX);
         const kbFlatW = ensureInnerValueNode(kb, flatW);
 

@@ -6,6 +6,7 @@ import type { ValueNode, KnownShape, StaticShape, ConcreteValueNode } from "../.
 import { DataType } from "../../ir/OnnxTypes.js";
 import { getRegionScopeTag, toStaticShape, int64Vec } from "../../utils/index.js";
 import { buildForLoopRegion, createAccumulatorCarry, type LoopScanOutput } from "./LoopBuilder.js";
+import { getLoopSemanticMeta, setLoopSemanticMeta } from "./LoopSemanticMeta.js";
 import {
     buildLinearIndex,
     buildMixedStrides,
@@ -333,6 +334,14 @@ export class LoopChainLowerer {
         for (const l of loops) {
             l.setMetadata("sourceOps", srcOps);
             l.setMetadata("sourceOpTypes", srcTypes);
+            const meta = getLoopSemanticMeta(l);
+            if (meta !== undefined) {
+                setLoopSemanticMeta(l, {
+                    ...meta,
+                    sourceOps: srcOps,
+                    sourceOpTypes: srcTypes,
+                });
+            }
         }
     }
 

@@ -411,7 +411,10 @@ export class LowerCoalescedMatMulRecipe implements LoopLoweringRecipe {
                 `mm_init_acc_${op.id}`,
                 makeTensorProto(dtype, [], [0]),
             );
-            const accIn = loopCtx.addCarry(`mm_acc_${op.id}`, initAcc, dtype, []);
+            const accIn = loopCtx.addCarry(`mm_acc_${op.id}`, initAcc, dtype, [], {
+                role: "scalar_reduction",
+                reductionKind: "add",
+            });
             const [isFirstK] = builder.createOp("Equal", [kIdxScalar, zeroI64]);
             [baseAcc] = builder.createOp("Where", [isFirstK, zeroVal, accIn]);
             const [newSum] = builder.createOp("Add", [baseAcc, prod]);

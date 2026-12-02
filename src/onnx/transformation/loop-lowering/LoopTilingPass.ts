@@ -18,6 +18,7 @@ import {
     topologicalSortOperationNodes,
     uniq,
 } from "../../utils/index.js";
+import { getLoopSemanticMeta, setLoopSemanticMeta } from "./LoopSemanticMeta.js";
 
 export interface LoopTilingOptions {
     /** Tile size (strip-mine factor). Must be > 1 to tile. */
@@ -295,12 +296,20 @@ export class LoopTilingPass implements GraphPass {
             ...(srcTypes !== undefined ? { sourceOpTypes: srcTypes } : {}),
         };
 
+        const origMeta = getLoopSemanticMeta(loopOp);
         const innerLoopOp = outerBodyBuilder
             .addNode(
                 uniq(outerBody, `Inner_${loopOp.id}`),
                 new OperationNode.Builder("Loop", innerLoopInputs, {}, [innerBody], inheritedMeta),
             )
             .as(OperationNode);
+        if (origMeta !== undefined) {
+            setLoopSemanticMeta(innerLoopOp, {
+                ...origMeta,
+                tripCount: typeof innerTripInput === "object" ? innerTripInput.id : T,
+                tileSize: T,
+            });
+        }
 
         for (const inp of innerLoopInputs) {
             if (outerBody.hasNode(inp.id)) {
@@ -343,6 +352,13 @@ export class LoopTilingPass implements GraphPass {
                 new OperationNode.Builder("Loop", outerLoopInputs, {}, [outerBody], inheritedMeta),
             )
             .as(OperationNode);
+        if (origMeta !== undefined) {
+            setLoopSemanticMeta(tiledOuterLoop, {
+                ...origMeta,
+                tripCount: outerTripInput.id,
+                tileSize: T,
+            });
+        }
 
         for (const inp of outerLoopInputs) {
             if (rootBuilder.graph.hasNode(inp.id)) {

@@ -118,7 +118,9 @@ export function getOrCreateIterationSpaceCounters(
             `init_cnt_${tag}_${k}`,
             scalarInt64(0),
         );
-        const cIn = loopCtx.addCarry(`cnt_${tag}_${k}`, initZeroOuter, DataType.INT64, []);
+        const cIn = loopCtx.addCarry(`cnt_${tag}_${k}`, initZeroOuter, DataType.INT64, [], {
+            role: "agu_counter",
+        });
         counters[k] = cIn;
 
         const boundNode =
@@ -165,6 +167,7 @@ export function buildAguPointer(
     tag: string,
     initialOffset: number | ValueNode = 0,
     stepEnable?: ConcreteValueNode,
+    baseTensorId?: string,
 ): ConcreteValueNode {
     const R = dims.length;
     const isAllStatic =
@@ -174,11 +177,39 @@ export function buildAguPointer(
         return builder.createConstant(`agu_const_zero_${tag}`, scalarInt64(0));
     }
 
+    let isUniformStep = false;
+    let uniformStep: number | undefined;
+    if (isAllStatic && R > 0) {
+        const sDimsPre = (dims as number[]).map((d) => (d > 0 ? d : 1));
+        const sStridesPre = strides as number[];
+        const deltasPre: number[] = new Array(R).fill(0);
+        let rewPre = 0;
+        for (let k = R - 1; k >= 0; k--) {
+            deltasPre[k] = sStridesPre[k] - rewPre;
+            rewPre += (sDimsPre[k] - 1) * sStridesPre[k];
+        }
+        const firstD = deltasPre[R - 1];
+        if (deltasPre.every((d, k) => sDimsPre[k] === 1 || d === firstD)) {
+            isUniformStep = true;
+            uniformStep = firstD;
+        }
+    }
+
     const initOuter =
         typeof initialOffset === "number"
             ? loopCtx.outerBuilder.createConstant(`init_ptr_${tag}`, scalarInt64(initialOffset))
             : initialOffset;
-    const ptrIn = loopCtx.addCarry(`ptr_${tag}`, initOuter, DataType.INT64, []);
+    const ptrIn = loopCtx.addCarry(`ptr_${tag}`, initOuter, DataType.INT64, [], {
+        role: "agu_pointer",
+        agu: {
+            ...(baseTensorId !== undefined ? { baseTensorId } : {}),
+            dims: dims.map((d) => (typeof d === "number" ? d : d.id)),
+            strides: strides.map((s) => (typeof s === "number" ? s : s.id)),
+            initialOffset: typeof initialOffset === "number" ? initialOffset : initialOffset.id,
+            isUniformStep,
+            ...(uniformStep !== undefined ? { uniformStep } : {}),
+        },
+    });
 
     if (R === 0) {
         loopCtx.setNextState(ptrIn, ptrIn);
@@ -440,6 +471,9 @@ export function resolveGatherScalarIndex(
             outRadix,
             alignedStrides,
             `in_${tRef.id}`,
+            0,
+            undefined,
+            tRef.id,
         );
     } else {
         const oDigits = decodeMixedRadix(builder, iter, outRadix, `gb_out_${tRef.id}`);

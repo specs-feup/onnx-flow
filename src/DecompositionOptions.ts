@@ -5,6 +5,7 @@ import type {
 } from "./onnx/transformation/TargetProfile.js";
 import type { BaseRecipe } from "./onnx/transformation/Recipe.js";
 import type OperationNode from "./onnx/ir/OperationNode.js";
+import type { ShapeSpecializationOptions } from "./onnx/transformation/optimization/SpecializeShapesPass.js";
 
 export enum IndexingMode {
     Pointer = "pointer",
@@ -194,6 +195,12 @@ export interface DecompositionOptions {
      * `allowedRecipes`, or a custom predicate) applied across canonicalization and loop lowering.
      */
     recipeFilter?: RecipeFilterOptions;
+
+    /**
+     * Optional static shape monomorphization bindings (symbolic dim overrides, per-input
+     * concrete shapes, or fallback dim) applied before canonicalization and loop lowering.
+     */
+    specializeShapes?: ShapeSpecializationOptions;
 }
 
 /**

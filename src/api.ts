@@ -121,6 +121,7 @@ export {
 } from "./onnx/transformation/loop-lowering/LoopFusionMatcher.js";
 export * from "./onnx/transformation/loop-lowering/LoopBuilder.js";
 export * from "./onnx/transformation/loop-lowering/LoopLoweringRecipe.js";
+export * from "./onnx/transformation/loop-lowering/LoopSemanticMeta.js";
 export * from "./onnx/transformation/loop-lowering/RecipeUtils.js";
 export { DeadCodeEliminationPass } from "./onnx/transformation/optimization/DeadCodeEliminationPass.js";
 export { ShapeOptimizationPass } from "./onnx/transformation/optimization/ShapeOptimizationPass.js";
@@ -128,6 +129,10 @@ export { ConstantFoldingPass } from "./onnx/transformation/optimization/Constant
 export { AlgebraicSimplificationPass } from "./onnx/transformation/optimization/AlgebraicSimplificationPass.js";
 export { CommonSubexpressionEliminationPass } from "./onnx/transformation/optimization/CommonSubexpressionEliminationPass.js";
 export { ConvBnFoldingPass } from "./onnx/transformation/optimization/ConvBnFoldingPass.js";
+export {
+    SpecializeShapesPass,
+    type ShapeSpecializationOptions,
+} from "./onnx/transformation/optimization/SpecializeShapesPass.js";
 export {
     Schedule,
     LOOP_LOWERING_RECIPE_NAMES,

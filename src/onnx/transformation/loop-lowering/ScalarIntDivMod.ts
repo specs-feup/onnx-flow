@@ -12,7 +12,9 @@ import {
     type ValueNode,
 } from "../../ir/OnnxTypes.js";
 import { bool, int64Vec, readTensorData, scalarInt64, uniq } from "../../utils/index.js";
+import { IndexingMode } from "../../../DecompositionOptions.js";
 import { ensureInnerValueNode } from "./RecipeUtils.js";
+import { setLoopSemanticMeta, type LoopCarryDescriptor } from "./LoopSemanticMeta.js";
 
 /** Maximum magnitude covered by the binary-long-division shift table (exact in JS Number & INT64). */
 const MAX_SAFE_DIV_MAGNITUDE = 2 ** 48;
@@ -76,6 +78,35 @@ function attachLoopOp(
         outerBuilder.addEdge(loopOp, outNode, spec.dtype, spec.shape);
         outputs.push(outNode);
     }
+
+    const carryCount = Math.max(0, loopInputs.length - 2);
+    const bodyInputs = innerGraph.getInputTensorNodes().toArray();
+    const carries: LoopCarryDescriptor[] = [];
+    for (let i = 0; i < carryCount; i++) {
+        const spec = outputSpecs[i];
+        carries.push({
+            carryIndex: i,
+            tag: spec.name,
+            innerInputId: bodyInputs[2 + i]?.id ?? `${tag}_carry_${i}`,
+            initialValId: loopInputs[2 + i].id,
+            outerOutputId: outputs[i].id,
+            elemType: spec.dtype,
+            shape: [...spec.shape],
+            role: "recurrence",
+        });
+    }
+    const tripVal = loopInputs[0];
+    const constTrip = readScalarIntConstant(tripVal);
+    const resolvedTrip: number | string = constTrip !== undefined ? constTrip : tripVal.id;
+    setLoopSemanticMeta(loopOp, {
+        granularity: "scalar",
+        indexingMode: IndexingMode.Pointer,
+        tripCount: resolvedTrip,
+        axes: [{ name: "bit", extent: resolvedTrip, kind: "reduction" }],
+        carries,
+        aguPointers: [],
+        scanOutputCount: Math.max(0, outputSpecs.length - carryCount),
+    });
 
     return { loopOp, outputs };
 }

@@ -26,6 +26,10 @@ import { ConstantFoldingPass } from "./optimization/ConstantFoldingPass.js";
 import { AlgebraicSimplificationPass } from "./optimization/AlgebraicSimplificationPass.js";
 import { CommonSubexpressionEliminationPass } from "./optimization/CommonSubexpressionEliminationPass.js";
 import { ConvBnFoldingPass } from "./optimization/ConvBnFoldingPass.js";
+import {
+    SpecializeShapesPass,
+    type ShapeSpecializationOptions,
+} from "./optimization/SpecializeShapesPass.js";
 import { resolveScheduleConfig, type ScheduleConfig } from "./schedule/Schedule.js";
 import { CacheReadPass } from "./schedule/CacheReadPass.js";
 import { ScheduleLoopTransformsPass } from "./schedule/ScheduleLoopTransformsPass.js";
@@ -82,6 +86,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
     private scheduleConfig?: ScheduleConfig | undefined;
     private targetProfile?: TargetProfile | undefined;
     private recipeFilter?: RecipeFilterOptions | undefined;
+    private specializeShapes?: ShapeSpecializationOptions | undefined;
 
     constructor(options: Partial<DecompositionOptions> = {}) {
         this.targetProfile = resolveTargetProfile(options.targetProfile);
@@ -110,6 +115,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
             merged.fuseMultiOutput ?? defaultDecompositionOptions.fuseMultiOutput ?? false;
         this.scheduleConfig = resolveScheduleConfig(merged.schedule);
         this.recipeFilter = merged.recipeFilter;
+        this.specializeShapes = merged.specializeShapes;
     }
 
     /** Returns the resolved `TargetProfile`, if one was configured. */
@@ -166,6 +172,23 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
         const scheduleCfg = this.scheduleConfig;
         const targetProfile = this.targetProfile;
         const recipeFilter = this.recipeFilter;
+
+        // Pre-Phase 0: Optional static shape specialization & immediate shape-constant folding
+        if (this.specializeShapes !== undefined) {
+            pm.addPass(new SpecializeShapesPass(this.specializeShapes));
+            if (this.optimizationOptions.constantFolding) {
+                pm.addPass(
+                    new ConstantFoldingPass(
+                        this.optimizationOptions.maxConstantFoldElements,
+                        this.optimizationOptions.trackHistory,
+                    ),
+                );
+            }
+            if (this.optimizationOptions.dce) {
+                pm.addPass(new DeadCodeEliminationPass(this.optimizationOptions.trackHistory));
+            }
+            pm.addPass(new InferShapesPass());
+        }
 
         if (scheduleCfg?.cacheReads !== undefined && scheduleCfg.cacheReads.length > 0) {
             pm.addPass(new CacheReadPass(scheduleCfg));

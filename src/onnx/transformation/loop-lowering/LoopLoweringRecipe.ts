@@ -5,6 +5,7 @@ import type { GraphBuilder } from "../../ir/GraphBuilder.js";
 import type { BaseRecipe } from "../Recipe.js";
 import type { IndexingMode } from "../../../DecompositionOptions.js";
 import type TensorNode from "../../ir/TensorNode.js";
+import type { LoopAxisDescriptor, LoopCarryMetaInput } from "./LoopSemanticMeta.js";
 
 export type RecipeApplyResult = ValueNode | { resultNode: ValueNode; nextCarry: ValueNode };
 
@@ -24,11 +25,16 @@ export interface LoopCarryContext {
         initialVal: ValueNode,
         elemTy: DataType,
         shape: KnownShape,
+        meta?: LoopCarryMetaInput,
     ): TensorNode.Class;
     /**
      * Binds the next-iteration state node for a previously registered carry input.
      */
     setNextState(carryInputNode: TensorNode.Class, nextState: ConcreteValueNode): void;
+    /**
+     * Optional: records the logical multi-dimensional iteration space axes for `LoopSemanticMeta`.
+     */
+    setIterationAxes?(axes: readonly LoopAxisDescriptor[]): void;
 }
 
 export interface LoopLoweringRecipe extends BaseRecipe {

@@ -4,6 +4,7 @@ import type { GraphPass } from "../GraphPass.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
 import { LoopTilingPass } from "../loop-lowering/LoopTilingPass.js";
+import { getLoopSemanticMeta, setLoopSemanticMeta } from "../loop-lowering/LoopSemanticMeta.js";
 import { matchesScheduleTarget, type ScheduleConfig } from "./Schedule.js";
 import { LoopUnrollingPass } from "./LoopUnrollingPass.js";
 
@@ -54,6 +55,10 @@ export class ScheduleLoopTransformsPass implements GraphPass {
                 for (const op of g.getOperationNodes().toArray()) {
                     if (op.type === "Loop" && matchesScheduleTarget(vec.target, op)) {
                         op.setMetadata("vectorWidth", vec.width);
+                        const meta = getLoopSemanticMeta(op);
+                        if (meta !== undefined) {
+                            setLoopSemanticMeta(op, { ...meta, vectorWidth: vec.width });
+                        }
                         changed = true;
                     }
                     for (const sub of op.regions) markMatching(sub);

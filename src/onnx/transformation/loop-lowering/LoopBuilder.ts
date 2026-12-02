@@ -9,6 +9,14 @@ import OnnxEdge from "../../ir/OnnxEdge.js";
 import { bool, int64Vec, scalarInt64, uniq, UNKNOWN_SHAPE, zeroTensor } from "../../utils/index.js";
 import { IndexingMode } from "../../../DecompositionOptions.js";
 import type { LoopCarryContext } from "./LoopLoweringRecipe.js";
+import {
+    inferCarryRoleFromTag,
+    setLoopSemanticMeta,
+    type AguPointerDescriptor,
+    type LoopAxisDescriptor,
+    type LoopCarryDescriptor,
+    type LoopCarryMetaInput,
+} from "./LoopSemanticMeta.js";
 
 export interface LoopCarriedVar {
     tag?: string;
@@ -177,6 +185,9 @@ export function buildForLoopRegion(
     const carriedInputs: TensorNode.Class[] = [];
     const loopOutputs: TensorNode.Class[] = [];
     const auxNextStates = new Map<string, ConcreteValueNode>();
+    const carryDescriptors: LoopCarryDescriptor[] = [];
+    const aguPointers: AguPointerDescriptor[] = [];
+    let iterationAxes: readonly LoopAxisDescriptor[] = [];
 
     const registerCarryInternal = (
         cTag: string,
@@ -184,6 +195,7 @@ export function buildForLoopRegion(
         cElemTy: DataType,
         cShape: KnownShape,
         isPrimary: boolean = false,
+        meta?: LoopCarryMetaInput,
     ): TensorNode.Class => {
         const idx = carries.length;
         carries.push({ tag: cTag, initialVal, elemTy: cElemTy, shape: cShape });
@@ -210,6 +222,29 @@ export function buildForLoopRegion(
             .as(TensorNode);
         loopOutputs.push(cOut);
 
+        const role =
+            meta?.role ?? (isPrimary ? "output_accumulator" : inferCarryRoleFromTag(cTag, cShape));
+        const reductionKind = meta?.reductionKind ?? (isPrimary ? "overwrite" : undefined);
+        carryDescriptors.push({
+            carryIndex: idx,
+            tag: cTag,
+            innerInputId: cIn.id,
+            initialValId: initialVal.id,
+            outerOutputId: cOut.id,
+            elemType: cElemTy,
+            shape: [...cShape],
+            role,
+            ...(reductionKind !== undefined ? { reductionKind } : {}),
+        });
+
+        if (meta?.agu !== undefined) {
+            aguPointers.push({
+                carryIndex: idx,
+                innerInputId: cIn.id,
+                ...meta.agu,
+            });
+        }
+
         return cIn;
     };
 
@@ -223,6 +258,7 @@ export function buildForLoopRegion(
             primaryCarryDef.elemTy,
             primaryCarryDef.shape,
             true,
+            { role: "output_accumulator", reductionKind: "overwrite" },
         );
     }
 
@@ -230,10 +266,13 @@ export function buildForLoopRegion(
         indexingMode,
         outerBuilder,
         innerBuilder,
-        addCarry: (cTag, initialVal, cElemTy, cShape) =>
-            registerCarryInternal(cTag, initialVal, cElemTy, cShape, false),
+        addCarry: (cTag, initialVal, cElemTy, cShape, meta) =>
+            registerCarryInternal(cTag, initialVal, cElemTy, cShape, false, meta),
         setNextState: (carryInputNode, nextState) => {
             auxNextStates.set(carryInputNode.id, nextState);
+        },
+        setIterationAxes: (axes) => {
+            iterationAxes = [...axes];
         },
     };
 
@@ -328,6 +367,29 @@ export function buildForLoopRegion(
         loopOutputs.forEach((outNode, idx) => {
             const def = carries[idx];
             outerBuilder.addEdge(loopOp, outNode, def.elemTy, def.shape);
+        });
+
+        const resolvedTrip: number | string =
+            typeof totalIters === "number" ? totalIters : totalIters.id;
+        const resolvedAxes: readonly LoopAxisDescriptor[] =
+            iterationAxes.length > 0
+                ? iterationAxes
+                : Array.isArray(carryLen) && carryLen.length > 0
+                  ? carryLen.map((d, i) => ({
+                        name: `d${i}`,
+                        extent: d,
+                        kind: "parallel" as const,
+                    }))
+                  : [{ name: "d0", extent: resolvedTrip, kind: "parallel" as const }];
+
+        setLoopSemanticMeta(loopOp, {
+            granularity: "scalar",
+            indexingMode,
+            tripCount: resolvedTrip,
+            axes: resolvedAxes,
+            carries: carryDescriptors,
+            aguPointers,
+            scanOutputCount: scanOutputs.length,
         });
 
         return loopOp;
