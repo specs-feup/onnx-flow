@@ -70,4 +70,16 @@ export class OpRegistry {
         if (bestVersion === -1) return undefined;
         return versionMap.get(bestVersion);
     }
+
+    /**
+     * Returns the latest registered schema for every operator type in alphabetical order.
+     */
+    public getAllLatestSchemas(opsetVersion: number = LATEST_ONNX_OPSET): OpSchema[] {
+        const result: OpSchema[] = [];
+        for (const opType of Array.from(this.schemas.keys()).sort((a, b) => a.localeCompare(b))) {
+            const schema = this.get(opType, opsetVersion);
+            if (schema !== undefined) result.push(schema);
+        }
+        return result;
+    }
 }
