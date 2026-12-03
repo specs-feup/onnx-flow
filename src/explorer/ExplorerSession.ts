@@ -21,8 +21,7 @@ import type { UnifiedExplorerJson } from "./ExplorerSerializer.js";
 import { generateUnifiedExplorerJson } from "./ExplorerSerializer.js";
 
 /**
- * Interactive graph exploration session managing transformation discovery,
- * tracked application, undo/redo history, and JSON export.
+ * @deprecated Legacy built-in explorer session; use the standalone `@specs-feup/onnx-flow-explorer` package instead.
  */
 export class ExplorerSession {
     public history: HistoryManager;

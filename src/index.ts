@@ -208,9 +208,12 @@ export async function runCli(rawArgs: string[] = hideBin(process.argv)): Promise
 
     const decompOptions = CliParser.toDecompositionOptions(argv);
 
-    // 3. Interactive explorer mode (bypasses automatic batch passes)
+    // 3. Interactive explorer mode (deprecated — prefer standalone @specs-feup/onnx-flow-explorer)
     if (argv.interactive) {
-        console.log("\nStarting Interactive Mode. Automatic passes bypassed.");
+        console.warn(
+            "\n[Deprecated] Built-in --interactive server is deprecated; use @specs-feup/onnx-flow-explorer instead.",
+        );
+        console.log("Starting legacy interactive mode. Automatic passes bypassed.");
         const session = new ExplorerSession(graph, decompOptions);
         startExplorerServer(session, 3000);
         return;

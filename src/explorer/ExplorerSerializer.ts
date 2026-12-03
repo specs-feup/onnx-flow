@@ -1,3 +1,6 @@
+/**
+ * @deprecated Legacy built-in explorer serializer; use the standalone `@specs-feup/onnx-flow-explorer` package instead.
+ */
 import type OnnxGraph from "../onnx/ir/OnnxGraph.js";
 import TensorNode from "../onnx/ir/TensorNode.js";
 import type { NodeSnapshot, EdgeSnapshot } from "../onnx/transformation/tracking/GraphActions.js";

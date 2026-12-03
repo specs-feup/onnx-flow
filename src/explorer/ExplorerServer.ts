@@ -3,6 +3,9 @@ import type { Request, Response } from "express";
 import type { ExplorerSession } from "./ExplorerSession.js";
 import { generateUnifiedExplorerJson } from "./ExplorerSerializer.js";
 
+/**
+ * @deprecated Legacy built-in explorer server; use the standalone `@specs-feup/onnx-flow-explorer` package instead.
+ */
 export function startExplorerServer(session: ExplorerSession, port: number = 3000): void {
     const app = express();
     app.use(express.json());
