@@ -54,6 +54,16 @@ export class LowerDetRecipe implements DecompositionRecipe {
         return true;
     }
 
+    getProducedOps(op: OperationNode.Class): readonly string[] {
+        const X = op.getInputs()?.[0];
+        if (!X || !Array.isArray(X.shape)) return this.producedOps;
+        const dims = toStaticShape(X.shape);
+        const n = dims[dims.length - 1];
+        if (n === 1) return ["Squeeze"];
+        if (n === 2 || n === 3) return ["Slice", "Squeeze", "Unsqueeze", "Mul", "Sub", "Add"];
+        return this.producedOps;
+    }
+
     apply(op: OperationNode.Class, builder: GraphBuilder): void {
         const X = asConcreteValueNode(op.getInputs()![0]);
         const Y = op.getOutputs()[0];

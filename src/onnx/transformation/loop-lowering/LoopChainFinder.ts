@@ -20,7 +20,12 @@ import {
     type IndexingMode,
     type RecipeFilterOptions,
 } from "../../../DecompositionOptions.js";
-import { isOpNativeForLoopLowering, type TargetProfile } from "../TargetProfile.js";
+import {
+    isOpNativeForLoopLowering,
+    selectBestRecipeForTarget,
+    type RecipeSelectionStrategy,
+    type TargetProfile,
+} from "../TargetProfile.js";
 import type { LoopLoweringRecipe } from "./LoopLoweringRecipe.js";
 import { createDefaultLoopLoweringRecipes } from "../RecipeCatalog.js";
 
@@ -53,6 +58,8 @@ export interface LoopFusionOptions {
     targetProfile?: TargetProfile;
     /** Optional recipe policy filter (`exactOnly`, `allowedRecipes`, `disabledRecipes`, `predicate`). */
     recipeFilter?: RecipeFilterOptions;
+    /** Optional recipe selection strategy override (`"isa-guided"` by default when `targetProfile` is set). */
+    recipeSelection?: RecipeSelectionStrategy;
 }
 
 export interface LoopBounds {
@@ -162,6 +169,20 @@ export class LoopChainFinder {
             if (isNative) {
                 return undefined;
             }
+        }
+        const effectiveStrategy =
+            this.options.recipeSelection ??
+            this.options.targetProfile?.recipeSelection ??
+            "isa-guided";
+        if (this.options.targetProfile !== undefined && effectiveStrategy !== "priority") {
+            const eligible = this.recipes.filter((recipe) => isEligible(recipe));
+            return selectBestRecipeForTarget(
+                eligible,
+                op,
+                this.options.targetProfile,
+                "loop-lowering",
+                { strategy: effectiveStrategy },
+            );
         }
         return this.recipes.find((recipe) => isEligible(recipe));
     }

@@ -33,6 +33,15 @@ abstract class BaseLowerArgMinMaxRecipe implements DecompositionRecipe {
         return dims[axis] > 0;
     }
 
+    getProducedOps(op: OperationNode.Class): readonly string[] {
+        const selectLast = getIntAttr(op, "select_last_index", 0) !== 0;
+        const extOp = this.targetOp === "ArgMax" ? "ReduceMax" : "ReduceMin";
+        const idxReduceOp = selectLast ? "ReduceMax" : "ReduceMin";
+        return extOp === idxReduceOp
+            ? [extOp, "Equal", "Range", "Reshape", "Where"]
+            : [extOp, idxReduceOp, "Equal", "Range", "Reshape", "Where"];
+    }
+
     apply(op: OperationNode.Class, builder: GraphBuilder): void {
         const X = op.getInputs()![0] as ConcreteValueNode;
         const Y = op.getOutputs()[0];

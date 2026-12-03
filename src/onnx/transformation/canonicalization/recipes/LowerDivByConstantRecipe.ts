@@ -29,6 +29,19 @@ export function isExactPowerOfTwoFloat(v: number, dt: DataType): boolean {
     return Math.abs(exp) <= maxAbsExp;
 }
 
+export function getDivByConstantProducedOps(op: OperationNode.Class): readonly string[] {
+    const B = op.getInputs()?.[1];
+    if (B !== undefined && B.is(ConstantNode)) {
+        const tv = B.as(ConstantNode).constantValue;
+        const dims = (tv.dims ?? []).map(Number);
+        const vals = readTensorData(B);
+        if (dims.length === 0 && vals !== undefined && vals[0] === 1) {
+            return ["Identity"];
+        }
+    }
+    return ["Mul"];
+}
+
 export function applyDivByReciprocalConstant(op: OperationNode.Class, builder: GraphBuilder): void {
     const ins = op.getInputs() as ConcreteValueNode[];
     const A = ins[0];
@@ -100,6 +113,10 @@ export class LowerDivByConstantRecipe implements DecompositionRecipe {
                 Number.isFinite(1 / v) &&
                 Math.abs(1 / v) <= limit,
         );
+    }
+
+    getProducedOps(op: OperationNode.Class): readonly string[] {
+        return getDivByConstantProducedOps(op);
     }
 
     apply(op: OperationNode.Class, builder: GraphBuilder): void {

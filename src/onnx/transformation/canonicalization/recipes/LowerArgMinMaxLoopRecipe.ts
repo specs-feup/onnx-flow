@@ -49,6 +49,32 @@ abstract class BaseLowerArgMinMaxLoopRecipe implements DecompositionRecipe {
         return X !== undefined && X.shape.length > 0;
     }
 
+    getProducedOps(op: OperationNode.Class): readonly string[] {
+        const selectLast = getIntAttr(op, "select_last_index", 0) !== 0;
+        const cmpOp =
+            this.targetOp === "ArgMax"
+                ? selectLast
+                    ? "GreaterOrEqual"
+                    : "Greater"
+                : selectLast
+                  ? "LessOrEqual"
+                  : "Less";
+        const ops = [
+            "Loop",
+            "Shape",
+            "Gather",
+            "ConstantOfShape",
+            "Cast",
+            cmpOp,
+            "Where",
+            "Identity",
+        ];
+        if (getIntAttr(op, "keepdims", 1) === 1) {
+            ops.push("Unsqueeze");
+        }
+        return ops;
+    }
+
     apply(op: OperationNode.Class, builder: GraphBuilder): void {
         const outerGraph = builder.graph;
         const X = op.getInputs()![0] as ConcreteValueNode;

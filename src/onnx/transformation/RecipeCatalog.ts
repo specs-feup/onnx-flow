@@ -588,6 +588,7 @@ export function createDefaultCanonicalizationRecipes(): DecompositionRecipe[] {
         new LowerSinhRecipe(),
         new LowerCoshRecipe(),
         new LowerTanhSigmoidRecipe(),
+        new LowerTanhDivRecipe(),
         new LowerAsinhRecipe(),
         new LowerAcoshRecipe(),
         new LowerAtanhRecipe(),
@@ -596,6 +597,7 @@ export function createDefaultCanonicalizationRecipes(): DecompositionRecipe[] {
         new LowerIsNanRecipe(),
         new LowerIsInfRecipe(),
         new LowerSqrtPCRecipe(),
+        new LowerSqrtRecipe(),
         new LowerLogPCRecipe(),
         new LowerSinPCRecipe(),
         new LowerCosPCRecipe(),
@@ -667,6 +669,47 @@ export function createDefaultCanonicalizationRecipes(): DecompositionRecipe[] {
         ...REDUCTION_NOOP_OP_TYPES.map((opType) => new LowerReductionNoopRecipe(opType)),
     ];
 }
+
+/**
+ * ONNX op types handled by Phase 2 `LoopLoweringPass` (beyond generic elementwise ops).
+ * Used by `CanonicalizationPass` when computing ISA reachability under `TargetProfile`.
+ */
+export const LOOP_LOWERABLE_OP_TYPES: ReadonlySet<string> = new Set([
+    "MatMul",
+    "Conv",
+    "ConvTranspose",
+    "Transpose",
+    "Range",
+    "CumSum",
+    "GatherElements",
+    "GatherND",
+    "ScatterND",
+    "MaxPool",
+    "AveragePool",
+    "Resize",
+    "ReverseSequence",
+    "Slice",
+    "Pad",
+    "Tile",
+    "OneHot",
+    "Concat",
+    "Softmax",
+    "LayerNormalization",
+    "LogSoftmax",
+    "RMSNormalization",
+    "Det",
+    "TopK",
+    "ReduceSum",
+    "ReduceMean",
+    "ReduceMax",
+    "ReduceMin",
+    "ReduceProd",
+    "ReduceL1",
+    "ReduceL2",
+    "ReduceLogSum",
+    "ReduceLogSumExp",
+    "ReduceSumSquare",
+]);
 
 /**
  * Instantiates the default set of loop-lowering recipes used by `LoopFusionMatcher`.

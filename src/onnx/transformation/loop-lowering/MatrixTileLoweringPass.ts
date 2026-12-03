@@ -8,6 +8,8 @@ import {
 } from "../../ir/OnnxTypes.js";
 import { IndexingMode } from "../../../DecompositionOptions.js";
 import type { GraphPass } from "../GraphPass.js";
+import { isOpNativeForLoopLowering, type TargetProfile } from "../TargetProfile.js";
+import { lookupScheduleMap, type ScheduleConfig } from "../schedule/Schedule.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
 import {
@@ -30,6 +32,10 @@ export interface MatrixTileLoweringOptions {
     readonly matrixTile: readonly [number, number, number];
     /** Addressing mode for tile AGU pointers (default: `IndexingMode.Pointer`). */
     readonly indexingMode?: IndexingMode;
+    /** Optional target profile (skips `MatMul` ops marked native for loop lowering). */
+    readonly targetProfile?: TargetProfile;
+    /** Optional schedule configuration (respects `stopAt` and `recipeOverrides`). */
+    readonly schedule?: ScheduleConfig;
 }
 
 function product(dims: readonly number[]): number {
@@ -61,6 +67,8 @@ export class MatrixTileLoweringPass implements GraphPass {
     private readonly tn: number;
     private readonly tk: number;
     private readonly indexingMode: IndexingMode;
+    private readonly targetProfile?: TargetProfile;
+    private readonly schedule?: ScheduleConfig;
 
     constructor(options: MatrixTileLoweringOptions) {
         const [tm, tn, tk] = options.matrixTile;
@@ -80,6 +88,12 @@ export class MatrixTileLoweringPass implements GraphPass {
         this.tn = tn;
         this.tk = tk;
         this.indexingMode = options.indexingMode ?? IndexingMode.Pointer;
+        if (options.targetProfile !== undefined) {
+            this.targetProfile = options.targetProfile;
+        }
+        if (options.schedule !== undefined) {
+            this.schedule = options.schedule;
+        }
     }
 
     public run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
@@ -89,6 +103,17 @@ export class MatrixTileLoweringPass implements GraphPass {
         for (const op of topoOps) {
             if (!graph.hasNode(op.id) || op.type !== "MatMul") continue;
             if (op.getMetadata("tiledMatrixKernel") === true) continue;
+            const stopPhase = lookupScheduleMap(this.schedule?.stopAt, op);
+            if (stopPhase === "none" || stopPhase === "canonicalization") continue;
+            const preferred = lookupScheduleMap(this.schedule?.recipeOverrides, op);
+            if (preferred !== undefined && preferred !== "MatrixTileLowering") continue;
+            if (
+                preferred === undefined &&
+                this.targetProfile !== undefined &&
+                isOpNativeForLoopLowering(this.targetProfile, op)
+            ) {
+                continue;
+            }
             if (this.tryLowerMatMul(graph, op, historyManager)) {
                 changed = true;
             }

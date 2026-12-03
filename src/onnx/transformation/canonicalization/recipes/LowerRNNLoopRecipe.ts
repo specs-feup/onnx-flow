@@ -50,6 +50,12 @@ export class LowerRNNLoopRecipe implements DecompositionRecipe {
         return matchRecurrentLoopOp(op, "RNN", 1);
     }
 
+    getProducedOps(op: OperationNode.Class): readonly string[] {
+        return getAttr(op, "clip") !== undefined
+            ? this.producedOps
+            : this.producedOps.filter((t) => t !== "Clip");
+    }
+
     apply(op: OperationNode.Class, builder: GraphBuilder): void {
         const ins = op.getInputs() as ConcreteValueNode[];
         const W = ins[1];

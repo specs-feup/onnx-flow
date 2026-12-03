@@ -32,6 +32,13 @@ export interface BaseRecipe {
     readonly exposesDataAccess: boolean;
     readonly producedOps: string[];
 
+    /**
+     * Optional node-specific refinement of `producedOps` for recipes whose emitted
+     * primitives depend on node attributes or constant operands (used by target-aware
+     * recipe selection).
+     */
+    getProducedOps?(node: OperationNode.Class): readonly string[];
+
     match(node: OperationNode.Class): boolean;
 }
 

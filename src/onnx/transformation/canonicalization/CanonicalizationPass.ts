@@ -21,9 +21,15 @@ import {
     lookupScheduleMap,
     type ScheduleConfig,
 } from "../schedule/Schedule.js";
-import { createDefaultCanonicalizationRecipes } from "../RecipeCatalog.js";
+import { createDefaultCanonicalizationRecipes, LOOP_LOWERABLE_OP_TYPES } from "../RecipeCatalog.js";
 import { isRecipeAllowed, type RecipeFilterOptions } from "../../../DecompositionOptions.js";
-import { isOpNativeForCanonicalization, type TargetProfile } from "../TargetProfile.js";
+import {
+    computeTargetLoweringDepths,
+    isOpNativeForCanonicalization,
+    selectBestRecipeForTarget,
+    type RecipeSelectionStrategy,
+    type TargetProfile,
+} from "../TargetProfile.js";
 
 /**
  * Normalization pass that rewrites high-level ONNX operations into simpler
@@ -39,6 +45,9 @@ export class CanonicalizationPass implements GraphPass {
     /** Maps ONNX opTypes to priority-sorted candidate recipes (first match wins). */
     private registry = new Map<string, DecompositionRecipe[]>();
 
+    /** Cached target-ISA lowering depths keyed by primary dtype (invalidated on `register`). */
+    private targetDepthCache = new Map<DataType | undefined, Map<string, number>>();
+
     constructor(
         private customRecipes?: DecompositionRecipe[],
         private options: {
@@ -53,6 +62,8 @@ export class CanonicalizationPass implements GraphPass {
             targetProfile?: TargetProfile;
             /** Optional recipe policy filter (`exactOnly`, `allowedRecipes`, `disabledRecipes`, `predicate`). */
             recipeFilter?: RecipeFilterOptions;
+            /** Optional recipe selection strategy override (`"isa-guided"` by default when `targetProfile` is set). */
+            recipeSelection?: RecipeSelectionStrategy;
         } = {},
     ) {
         const recipes = customRecipes ?? createDefaultCanonicalizationRecipes();
@@ -63,6 +74,7 @@ export class CanonicalizationPass implements GraphPass {
 
     /** Registers a recipe under its `targetOp`, maintaining descending priority order. */
     public register(recipe: DecompositionRecipe): void {
+        this.targetDepthCache.clear();
         const key = String(recipe.targetOp);
         const existing = this.registry.get(key);
         if (existing !== undefined) {
@@ -76,6 +88,44 @@ export class CanonicalizationPass implements GraphPass {
     /** Returns all registered canonicalization recipes for `opType` in priority order. */
     public getRecipesFor(opType: string): readonly DecompositionRecipe[] {
         return this.registry.get(opType) ?? [];
+    }
+
+    /** Lazily computes and caches minimum lowering depths toward `options.targetProfile`. */
+    private getTargetLoweringDepths(primaryDtype?: DataType): Map<string, number> | undefined {
+        const profile = this.options.targetProfile;
+        if (profile === undefined || profile.nativePrimitives.size === 0) {
+            return undefined;
+        }
+        const cacheKey = profile.nativeOpDataTypes !== undefined ? primaryDtype : undefined;
+        let cached = this.targetDepthCache.get(cacheKey);
+        if (cached !== undefined) return cached;
+
+        const filter = this.options.recipeFilter;
+        const allowedSet =
+            filter?.allowedRecipes !== undefined ? new Set(filter.allowedRecipes) : undefined;
+        const disabledSet =
+            filter?.disabledRecipes !== undefined ? new Set(filter.disabledRecipes) : undefined;
+        const staticRecipeFilter =
+            filter !== undefined
+                ? (r: { readonly name: string; readonly precision: string }): boolean => {
+                      if (filter.exactOnly === true && r.precision === "approximation") {
+                          return false;
+                      }
+                      if (allowedSet !== undefined && !allowedSet.has(r.name)) return false;
+                      if (disabledSet !== undefined && disabledSet.has(r.name)) return false;
+                      return true;
+                  }
+                : undefined;
+
+        cached = computeTargetLoweringDepths(profile, this.registry, {
+            ...(this.options.loopLowering === true
+                ? { phase2LowerableOps: LOOP_LOWERABLE_OP_TYPES }
+                : {}),
+            ...(cacheKey !== undefined ? { primaryDtype: cacheKey } : {}),
+            ...(staticRecipeFilter !== undefined ? { recipeFilter: staticRecipeFilter } : {}),
+        });
+        this.targetDepthCache.set(cacheKey, cached);
+        return cached;
     }
 
     /**
@@ -239,11 +289,43 @@ export class CanonicalizationPass implements GraphPass {
                 const isEligible = (c: DecompositionRecipe): boolean =>
                     isRecipeAllowed(c, op, recipeFilter) && c.match(op);
 
-                const recipe =
-                    preferredRecipe !== undefined
-                        ? (candidates.find((c) => c.name === preferredRecipe && isEligible(c)) ??
-                          candidates.find((c) => isEligible(c)))
-                        : candidates.find((candidate) => isEligible(candidate));
+                const effectiveStrategy =
+                    this.options.recipeSelection ??
+                    this.options.targetProfile?.recipeSelection ??
+                    "isa-guided";
+
+                let recipe: DecompositionRecipe | undefined;
+                if (preferredRecipe !== undefined) {
+                    recipe =
+                        candidates.find((c) => c.name === preferredRecipe && isEligible(c)) ??
+                        candidates.find((c) => isEligible(c));
+                } else if (
+                    this.options.targetProfile !== undefined &&
+                    effectiveStrategy !== "priority" &&
+                    candidates.length > 1
+                ) {
+                    const eligible = candidates.filter((candidate) => isEligible(candidate));
+                    if (eligible.length > 1) {
+                        const primaryDtype =
+                            (op.getInputs()?.[0]?.literalType as DataType | undefined) ??
+                            (op.getOutputs()[0]?.literalType as DataType | undefined);
+                        const loweringDepthByOp = this.getTargetLoweringDepths(primaryDtype);
+                        recipe = selectBestRecipeForTarget(
+                            eligible,
+                            op,
+                            this.options.targetProfile,
+                            "canonicalization",
+                            {
+                                ...(loweringDepthByOp !== undefined ? { loweringDepthByOp } : {}),
+                                strategy: effectiveStrategy,
+                            },
+                        );
+                    } else {
+                        recipe = eligible[0];
+                    }
+                } else {
+                    recipe = candidates.find((candidate) => isEligible(candidate));
+                }
                 if (recipe === undefined) continue;
 
                 const opportunity = new TransformationOpportunity(

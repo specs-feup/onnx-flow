@@ -6,7 +6,7 @@ import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
 import { IndexingMode, type RecipeFilterOptions } from "../../../DecompositionOptions.js";
 import type { ScheduleConfig } from "../schedule/Schedule.js";
-import type { TargetProfile } from "../TargetProfile.js";
+import type { RecipeSelectionStrategy, TargetProfile } from "../TargetProfile.js";
 import inferShapes, { propagateToRegion } from "../../schema/InferShapes.js";
 import { assignRegionScopeTag, getRegionScopeTag } from "../../utils/index.js";
 
@@ -31,6 +31,8 @@ export interface LoopLoweringPassOptions {
     targetProfile?: TargetProfile;
     /** Optional recipe policy filter (`exactOnly`, `allowedRecipes`, `disabledRecipes`, `predicate`). */
     recipeFilter?: RecipeFilterOptions;
+    /** Optional recipe selection strategy override (`"isa-guided"` by default when `targetProfile` is set). */
+    recipeSelection?: RecipeSelectionStrategy;
 }
 
 /**

@@ -1,12 +1,23 @@
 import { IndexingMode, type DecompositionOptions } from "../../DecompositionOptions.js";
 import type OperationNode from "../ir/OperationNode.js";
 import { DataType } from "../ir/OnnxTypes.js";
+import type { BaseRecipe } from "./Recipe.js";
 
 /** Built-in target hardware profile identifiers supported out of the box. */
 export type BuiltinTargetProfileName = "scalar-cgra" | "vector-dsp";
 
 /** Preferred 4D spatial tensor memory layout for hardware lowering. */
 export type PreferredLayout = "NCHW" | "NHWC";
+
+/**
+ * Strategy used to pick among multiple eligible recipes for a non-native op when a
+ * `TargetProfile` is active:
+ * - `"isa-guided"` (default when a `TargetProfile` is specified): ranks candidates by
+ *   ISA reachability, direct native closure, and lowering depth, breaking ties by priority.
+ * - `"priority"`: preserves pure static recipe `priority` order while still using the
+ *   `TargetProfile` ISA as a stopping boundary.
+ */
+export type RecipeSelectionStrategy = "isa-guided" | "priority";
 
 /**
  * Describes a target hardware architecture's native primitive set, optional
@@ -83,6 +94,13 @@ export interface TargetProfile {
      * into channel-last layout so channel vectors and tiles are contiguous in memory.
      */
     readonly preferredLayout?: PreferredLayout;
+
+    /**
+     * Optional strategy for selecting among competing recipes when lowering non-native ops
+     * (`"isa-guided"` by default when a `TargetProfile` is active; `"priority"` to reproduce
+     * pure static-priority selection while still stopping at native ops).
+     */
+    readonly recipeSelection?: RecipeSelectionStrategy;
 }
 
 /**
@@ -242,6 +260,229 @@ export function isOpNativeForLoopLowering(
         return false;
     }
     return matchesProfileDtype(profile, op);
+}
+
+/**
+ * Evaluates whether a prospective emitted `opType` (from a recipe's `producedOps`) is
+ * natively supported by `profile` for a given lowering phase and optional element dtype.
+ */
+export function isOpTypeNativeForTarget(
+    profile: TargetProfile,
+    opType: string,
+    phase: "canonicalization" | "loop-lowering",
+    primaryDtype?: DataType,
+): boolean {
+    const inSet =
+        phase === "canonicalization"
+            ? profile.nativePrimitives.has(opType)
+            : profile.nativePrimitives.has(opType) || profile.nativeTensorOps?.has(opType) === true;
+    if (!inSet) return false;
+
+    const allowed = profile.nativeOpDataTypes?.[opType];
+    if (allowed === undefined) return true;
+    if (primaryDtype === undefined || primaryDtype === DataType.UNDEFINED) return false;
+    return allowed.has(primaryDtype);
+}
+
+/**
+ * Optional reachability metadata passed to `selectBestRecipeForTarget` so recipe selection
+ * can deprioritize decompositions that emit unlowerable non-native ops and prefer shallower
+ * lowering paths toward the target ISA.
+ */
+export interface RecipeSelectionContext {
+    /**
+     * Map from ONNX opType to minimum canonicalization steps needed to reach `profile`'s
+     * native primitive set (`0` = directly native, finite `k` = reachable in `k` steps,
+     * absent = unlowerable outside the target ISA).
+     */
+    readonly loweringDepthByOp?: ReadonlyMap<string, number>;
+    /**
+     * Optional override for `profile.recipeSelection` (`"isa-guided"` by default when
+     * `profile` is specified; `"priority"` returns `eligible[0]`).
+     */
+    readonly strategy?: RecipeSelectionStrategy;
+}
+
+/**
+ * Computes minimum canonicalization lowering depths for every op type in `registry`
+ * relative to `profile.nativePrimitives` (0 = directly native, finite k = reaches native
+ * ops in k steps, absent = unlowerable).
+ *
+ * When `phase2LowerableOps` is provided and `Loop` is native in `profile`, those ops are
+ * seeded as reachable (depth 1) so canonicalization does not penalize Phase 2 hand-off ops
+ * like `MatMul` or `Conv` as unlowerable.
+ */
+export function computeTargetLoweringDepths(
+    profile: TargetProfile,
+    registry: ReadonlyMap<string, readonly BaseRecipe[]>,
+    options?: {
+        readonly phase2LowerableOps?: ReadonlySet<string>;
+        readonly primaryDtype?: DataType;
+        readonly recipeFilter?: (recipe: BaseRecipe) => boolean;
+    },
+): Map<string, number> {
+    const primaryDtype = options?.primaryDtype;
+    const depths = new Map<string, number>();
+
+    for (const opType of profile.nativePrimitives) {
+        if (isOpTypeNativeForTarget(profile, opType, "canonicalization", primaryDtype)) {
+            depths.set(opType, 0);
+        }
+    }
+
+    if (
+        options?.phase2LowerableOps !== undefined &&
+        isOpTypeNativeForTarget(profile, "Loop", "canonicalization")
+    ) {
+        for (const opType of options.phase2LowerableOps) {
+            if (!depths.has(opType)) {
+                depths.set(opType, 1);
+            }
+        }
+    }
+
+    const maxIters = registry.size + 1;
+    for (let iter = 0; iter < maxIters; iter++) {
+        let changed = false;
+        for (const [opType, recipes] of registry) {
+            if (depths.get(opType) === 0) continue;
+            let best = depths.get(opType) ?? Number.POSITIVE_INFINITY;
+            for (const recipe of recipes) {
+                if (options?.recipeFilter !== undefined && !options.recipeFilter(recipe)) {
+                    continue;
+                }
+                if (recipe.producedOps.length === 0) continue;
+                let maxChild = 0;
+                for (const childOp of recipe.producedOps) {
+                    const childDepth = depths.get(childOp);
+                    if (childDepth === undefined) {
+                        maxChild = Number.POSITIVE_INFINITY;
+                        break;
+                    }
+                    if (childDepth > maxChild) {
+                        maxChild = childDepth;
+                    }
+                }
+                const candidateDepth = maxChild + 1;
+                if (candidateDepth < best) {
+                    best = candidateDepth;
+                }
+            }
+            if (best < (depths.get(opType) ?? Number.POSITIVE_INFINITY)) {
+                depths.set(opType, best);
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+
+    return depths;
+}
+
+/**
+ * Selects the best eligible recipe for `op` guided by `profile`'s custom ISA sets
+ * (`nativePrimitives`, `nativeTensorOps`, `nativeOpDataTypes`) and each recipe's
+ * `producedOps` (or node-specific `getProducedOps(op)`).
+ *
+ * `eligible` must already be filtered by `recipeFilter` + `match(op)` and sorted by
+ * descending `priority`. When `profile` is absent or declares no native op sets, returns
+ * `eligible[0]` (pure priority order).
+ *
+ * Ranking order (lexicographic, preserving priority on ties):
+ * 1. Fewer unlowerable non-native ops (when `context.loweringDepthByOp` is provided)
+ * 2. Directly ISA-closed recipes (`nonNativeCount === 0`) over partially native ones
+ * 3. (Canonicalization only) Shallower max lowering depth, then fewer non-native ops
+ * 4. Higher static recipe `priority` (earlier index in `eligible`)
+ */
+export function selectBestRecipeForTarget<R extends BaseRecipe>(
+    eligible: readonly R[],
+    op: OperationNode.Class,
+    profile: TargetProfile | undefined,
+    phase: "canonicalization" | "loop-lowering",
+    context?: RecipeSelectionContext,
+): R | undefined {
+    if (eligible.length === 0) return undefined;
+    if (eligible.length === 1 || profile === undefined) return eligible[0];
+
+    const strategy = context?.strategy ?? profile.recipeSelection ?? "isa-guided";
+    if (strategy === "priority") return eligible[0];
+
+    const hasDeclarativeIsa =
+        profile.nativePrimitives.size > 0 ||
+        (phase === "loop-lowering" && (profile.nativeTensorOps?.size ?? 0) > 0);
+    if (!hasDeclarativeIsa) return eligible[0];
+
+    const primaryDtype =
+        (op.getInputs()?.[0]?.literalType as DataType | undefined) ??
+        (op.getOutputs()[0]?.literalType as DataType | undefined);
+    const depthMap = context?.loweringDepthByOp;
+
+    interface RecipeScore {
+        readonly recipe: R;
+        readonly unlowerableCount: number;
+        readonly isFullyNative: boolean;
+        readonly maxDepth: number;
+        readonly nonNativeCount: number;
+    }
+
+    const scoreRecipe = (recipe: R): RecipeScore => {
+        const rawOps =
+            recipe.getProducedOps !== undefined ? recipe.getProducedOps(op) : recipe.producedOps;
+        const uniqueOps = new Set(rawOps);
+        let unlowerableCount = 0;
+        let nonNativeCount = 0;
+        let maxDepth = 0;
+
+        for (const producedOp of uniqueOps) {
+            if (isOpTypeNativeForTarget(profile, producedOp, phase, primaryDtype)) {
+                continue;
+            }
+            nonNativeCount++;
+            if (depthMap !== undefined) {
+                const depth = depthMap.get(producedOp);
+                if (depth === undefined) {
+                    unlowerableCount++;
+                    maxDepth = Number.POSITIVE_INFINITY;
+                } else if (depth > maxDepth) {
+                    maxDepth = depth;
+                }
+            }
+        }
+
+        return {
+            recipe,
+            unlowerableCount,
+            isFullyNative: nonNativeCount === 0,
+            maxDepth,
+            nonNativeCount,
+        };
+    };
+
+    let best = scoreRecipe(eligible[0]);
+    for (let i = 1; i < eligible.length; i++) {
+        const cand = scoreRecipe(eligible[i]);
+        if (cand.unlowerableCount !== best.unlowerableCount) {
+            if (cand.unlowerableCount < best.unlowerableCount) best = cand;
+            continue;
+        }
+        if (cand.isFullyNative !== best.isFullyNative) {
+            if (cand.isFullyNative) best = cand;
+            continue;
+        }
+        if (phase === "canonicalization") {
+            if (cand.maxDepth !== best.maxDepth) {
+                if (cand.maxDepth < best.maxDepth) best = cand;
+                continue;
+            }
+            if (cand.nonNativeCount !== best.nonNativeCount) {
+                if (cand.nonNativeCount < best.nonNativeCount) best = cand;
+                continue;
+            }
+        }
+        // Tie: preserve earlier (higher-priority) candidate
+    }
+
+    return best.recipe;
 }
 
 /**

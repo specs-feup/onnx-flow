@@ -12,6 +12,7 @@ import { defaultDecompositionOptions } from "../DecompositionOptions.js";
 import {
     BUILTIN_TARGET_PROFILES,
     type BuiltinTargetProfileName,
+    type RecipeSelectionStrategy,
 } from "../onnx/transformation/TargetProfile.js";
 
 /**
@@ -42,6 +43,7 @@ export interface CliArguments {
     optShapeOptimization?: boolean;
     optTrackHistory?: boolean;
     targetProfile?: BuiltinTargetProfileName;
+    recipeSelection?: RecipeSelectionStrategy;
     exactOnly?: boolean;
     disableRecipe?: string[];
     indexingMode: IndexingMode;
@@ -116,6 +118,7 @@ export class CliParser {
             .group(
                 [
                     "targetProfile",
+                    "recipeSelection",
                     "canonicalize",
                     "fuse",
                     "coalesce",
@@ -247,6 +250,12 @@ export class CliParser {
                 describe: "Target hardware primitive profile ('scalar-cgra' or 'vector-dsp')",
                 type: "string",
                 choices: Object.keys(BUILTIN_TARGET_PROFILES) as BuiltinTargetProfileName[],
+            })
+            .option("recipeSelection", {
+                describe:
+                    "Recipe selection strategy under a targetProfile ('isa-guided' by default when a targetProfile is set, or 'priority' for pure static priority)",
+                type: "string",
+                choices: ["isa-guided", "priority"] as const,
             })
             .option("exactOnly", {
                 describe: "Forbid approximation recipes (only exact decompositions may run)",
@@ -409,6 +418,9 @@ export class CliParser {
             ...(argv.useScanOutputs !== undefined ? { useScanOutputs: argv.useScanOutputs } : {}),
             ...(argv.partition !== undefined ? { partition: argv.partition } : {}),
             ...(targetProfile !== undefined ? { targetProfile } : {}),
+            ...(argv.recipeSelection !== undefined
+                ? { recipeSelection: argv.recipeSelection as RecipeSelectionStrategy }
+                : {}),
             ...(argv.exactOnly !== undefined ? { exactOnly: argv.exactOnly } : {}),
             ...(argv.disableRecipe !== undefined ? { disableRecipe: argv.disableRecipe } : {}),
             ...(argv.optConvBnFolding !== undefined
@@ -494,6 +506,9 @@ export class CliParser {
             loopLowering: argv.loopLowering,
             indexingMode: argv.indexingMode,
             ...(argv.targetProfile !== undefined ? { targetProfile: argv.targetProfile } : {}),
+            ...(argv.recipeSelection !== undefined
+                ? { recipeSelection: argv.recipeSelection }
+                : {}),
             ...(recipeFilter !== undefined ? { recipeFilter } : {}),
             ...(argv.useScanOutputs !== undefined ? { useScanOutputs: argv.useScanOutputs } : {}),
             ...(argv.tileSize !== undefined ? { tileSize: argv.tileSize } : {}),

@@ -85,8 +85,13 @@ export {
     resolveTargetProfile,
     isOpNativeForCanonicalization,
     isOpNativeForLoopLowering,
+    isOpTypeNativeForTarget,
+    computeTargetLoweringDepths,
+    selectBestRecipeForTarget,
     type BuiltinTargetProfileName,
     type PreferredLayout,
+    type RecipeSelectionContext,
+    type RecipeSelectionStrategy,
     type TargetProfile,
 } from "./onnx/transformation/TargetProfile.js";
 export * from "./onnx/transformation/Recipe.js";

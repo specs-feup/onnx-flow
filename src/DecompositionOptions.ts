@@ -2,6 +2,7 @@ import type { Schedule, ScheduleConfig } from "./onnx/transformation/schedule/Sc
 import type {
     BuiltinTargetProfileName,
     PreferredLayout,
+    RecipeSelectionStrategy,
     TargetProfile,
 } from "./onnx/transformation/TargetProfile.js";
 import type { BaseRecipe } from "./onnx/transformation/Recipe.js";
@@ -196,6 +197,13 @@ export interface DecompositionOptions {
      * `allowedRecipes`, or a custom predicate) applied across canonicalization and loop lowering.
      */
     recipeFilter?: RecipeFilterOptions;
+
+    /**
+     * Optional recipe selection strategy when multiple recipes match a non-native op under
+     * an active `targetProfile` (overrides `targetProfile.recipeSelection` when specified).
+     * Defaults to `"isa-guided"` whenever `targetProfile` is provided, and `"priority"` otherwise.
+     */
+    recipeSelection?: RecipeSelectionStrategy;
 
     /**
      * Optional static shape monomorphization bindings (symbolic dim overrides, per-input

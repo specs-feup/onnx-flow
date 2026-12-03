@@ -62,6 +62,33 @@ export class LowerPowSmallIntRecipe implements DecompositionRecipe {
         return this.readUniformExponent(op) !== undefined;
     }
 
+    getProducedOps(op: OperationNode.Class): readonly string[] {
+        const p = this.readUniformExponent(op);
+        switch (p) {
+            case 0:
+                return ["Shape", "ConstantOfShape"];
+            case 1:
+                return ["Identity"];
+            case 2:
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+            case 8:
+                return ["Mul"];
+            case 0.5:
+                return ["Sqrt"];
+            case -1:
+                return ["Reciprocal"];
+            case -2:
+                return ["Mul", "Reciprocal"];
+            case -0.5:
+                return ["Sqrt", "Reciprocal"];
+            default:
+                return this.producedOps;
+        }
+    }
+
     apply(op: OperationNode.Class, builder: GraphBuilder): void {
         const ins = op.getInputs() as ConcreteValueNode[];
         const A = ins[0];

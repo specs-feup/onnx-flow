@@ -36,7 +36,12 @@ import {
 import { resolveScheduleConfig, type ScheduleConfig } from "./schedule/Schedule.js";
 import { CacheReadPass } from "./schedule/CacheReadPass.js";
 import { ScheduleLoopTransformsPass } from "./schedule/ScheduleLoopTransformsPass.js";
-import { resolveTargetProfile, type PreferredLayout, type TargetProfile } from "./TargetProfile.js";
+import {
+    resolveTargetProfile,
+    type PreferredLayout,
+    type RecipeSelectionStrategy,
+    type TargetProfile,
+} from "./TargetProfile.js";
 
 /** Thin pass wrapper around the standalone CGRA decomposition example. */
 class CgraDecompositionPass implements GraphPass {
@@ -89,6 +94,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
     private scheduleConfig?: ScheduleConfig | undefined;
     private targetProfile?: TargetProfile | undefined;
     private recipeFilter?: RecipeFilterOptions | undefined;
+    private recipeSelection?: RecipeSelectionStrategy | undefined;
     private specializeShapes?: ShapeSpecializationOptions | undefined;
     private vectorWidth?: number | undefined;
     private matrixTile?: readonly [number, number, number] | undefined;
@@ -121,6 +127,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
             merged.fuseMultiOutput ?? defaultDecompositionOptions.fuseMultiOutput ?? false;
         this.scheduleConfig = resolveScheduleConfig(merged.schedule);
         this.recipeFilter = merged.recipeFilter;
+        this.recipeSelection = merged.recipeSelection ?? this.targetProfile?.recipeSelection;
         this.specializeShapes = merged.specializeShapes;
         this.vectorWidth = merged.vectorWidth ?? this.targetProfile?.vectorWidth;
         this.matrixTile = merged.matrixTile ?? this.targetProfile?.matrixTile;
@@ -181,6 +188,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
         const scheduleCfg = this.scheduleConfig;
         const targetProfile = this.targetProfile;
         const recipeFilter = this.recipeFilter;
+        const recipeSelection = this.recipeSelection;
 
         // Pre-Phase 0: Optional static shape specialization & immediate shape-constant folding
         if (this.specializeShapes !== undefined) {
@@ -234,6 +242,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                     ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
                     ...(targetProfile !== undefined ? { targetProfile } : {}),
                     ...(recipeFilter !== undefined ? { recipeFilter } : {}),
+                    ...(recipeSelection !== undefined ? { recipeSelection } : {}),
                 }),
             );
             this.addCleanupOptimizationPasses(pm, false);
@@ -251,6 +260,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                         ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
                         ...(targetProfile !== undefined ? { targetProfile } : {}),
                         ...(recipeFilter !== undefined ? { recipeFilter } : {}),
+                        ...(recipeSelection !== undefined ? { recipeSelection } : {}),
                     }),
                 );
                 this.addCleanupOptimizationPasses(pm, false);
@@ -265,6 +275,8 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                     new MatrixTileLoweringPass({
                         matrixTile: this.matrixTile,
                         indexingMode: this.indexingMode,
+                        ...(targetProfile !== undefined ? { targetProfile } : {}),
+                        ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
                     }),
                 );
                 if (this.optimizationOptions.constantFolding) {
@@ -301,6 +313,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                     ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
                     ...(targetProfile !== undefined ? { targetProfile } : {}),
                     ...(recipeFilter !== undefined ? { recipeFilter } : {}),
+                    ...(recipeSelection !== undefined ? { recipeSelection } : {}),
                 }),
             );
 
@@ -316,6 +329,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                         ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
                         ...(targetProfile !== undefined ? { targetProfile } : {}),
                         ...(recipeFilter !== undefined ? { recipeFilter } : {}),
+                        ...(recipeSelection !== undefined ? { recipeSelection } : {}),
                     }),
                 );
                 // Infer 0D shapes inside newly emitted Loop bodies, then recursively canonicalize
@@ -330,6 +344,7 @@ export default class OnnxGraphTransformer implements Graph.Transformation<
                         ...(scheduleCfg !== undefined ? { schedule: scheduleCfg } : {}),
                         ...(targetProfile !== undefined ? { targetProfile } : {}),
                         ...(recipeFilter !== undefined ? { recipeFilter } : {}),
+                        ...(recipeSelection !== undefined ? { recipeSelection } : {}),
                     }),
                 );
             }

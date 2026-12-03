@@ -14,12 +14,17 @@ import {
     resolveTargetProfile,
     type TargetProfile,
 } from "../../../src/onnx/transformation/TargetProfile.js";
-import { resolveOptimizationOptions } from "../../../src/DecompositionOptions.js";
+import { IndexingMode, resolveOptimizationOptions } from "../../../src/DecompositionOptions.js";
 import type { GraphPass } from "../../../src/onnx/transformation/GraphPass.js";
 import { FixedPointPassGroup, PassManager } from "../../../src/onnx/transformation/PassManager.js";
+import { HistoryManager } from "../../../src/onnx/transformation/tracking/HistoryManager.js";
+import { Schedule } from "../../../src/onnx/transformation/schedule/Schedule.js";
+import { LoopChainFinder } from "../../../src/onnx/transformation/loop-lowering/LoopChainFinder.js";
+import type { LoopLoweringRecipe } from "../../../src/onnx/transformation/loop-lowering/LoopLoweringRecipe.js";
 import { LowerConvRecipe } from "../../../src/onnx/transformation/loop-lowering/recipes/LowerConvRecipe.js";
+import { PostLoopLoweringPass } from "../../../src/onnx/transformation/loop-lowering/PostLoopLoweringPass.js";
 import { CliParser } from "../../../src/cli/CliOptions.js";
-import { collectGraphMetrics, makeTensorProto } from "../../../src/onnx/utils/index.js";
+import { collectGraphMetrics, int64Vec, makeTensorProto } from "../../../src/onnx/utils/index.js";
 import {
     exportGraphToOnnx as apiExportGraphToOnnx,
     loadOnnxFile,
@@ -456,5 +461,526 @@ describe("Customization Control: TargetProfile, OptimizationOptions, PassManager
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
+    });
+
+    it("guides canonicalization recipe selection using TargetProfile ISA (Tanh, Sqrt, Pow, loop-free RNN)", async () => {
+        // 1. Tanh: Sinh/Cosh/Div ISA chooses LowerTanhDiv; Sigmoid/Add/Mul ISA chooses LowerTanhSigmoid
+        const buildTanhGraph = (prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const x = b.createTensor("X", DataType.FLOAT, [4], "input");
+            const [y] = b.createOp("Tanh", [x], {}, [{ type: DataType.FLOAT, shape: [4] }]);
+            if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+            return g;
+        };
+
+        const hyperbolicIsa: TargetProfile = {
+            name: "hyperbolic-dsp",
+            description: "DSP with native Sinh, Cosh, Div",
+            nativePrimitives: new Set(["Sinh", "Cosh", "Div", "Add", "Mul"]),
+        };
+        const tanhRef = buildTanhGraph("tanh");
+        const tanhHyp = buildTanhGraph("tanh");
+        const hypReport = new OnnxGraphTransformer({
+            targetProfile: hyperbolicIsa,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(tanhHyp);
+
+        const hypOps = collectAllOpTypes(tanhHyp);
+        expect(hypOps.has("Sinh")).toBe(true);
+        expect(hypOps.has("Cosh")).toBe(true);
+        expect(hypOps.has("Div")).toBe(true);
+        expect(hypOps.has("Sigmoid")).toBe(false);
+        expect(
+            hypReport.history.getHistory().some((p) => p.meta?.recipeName === "LowerTanhDiv"),
+        ).toBe(true);
+        await assertOrtEquivalence(tanhRef, tanhHyp, {
+            tanh_X: new ort.Tensor("float32", new Float32Array([-1.5, -0.25, 0.5, 1.25]), [4]),
+        });
+
+        const sigmoidIsa: TargetProfile = {
+            name: "sigmoid-dsp",
+            description: "DSP with native Sigmoid, Add, Mul",
+            nativePrimitives: new Set(["Sigmoid", "Add", "Mul"]),
+        };
+        const tanhSig = buildTanhGraph("tanh");
+        const sigReport = new OnnxGraphTransformer({
+            targetProfile: sigmoidIsa,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(tanhSig);
+        const sigOps = collectAllOpTypes(tanhSig);
+        expect(sigOps.has("Sigmoid")).toBe(true);
+        expect(sigOps.has("Sinh")).toBe(false);
+        expect(
+            sigReport.history.getHistory().some((p) => p.meta?.recipeName === "LowerTanhSigmoid"),
+        ).toBe(true);
+
+        // Depth-guided tie-break: Sinh/Cosh native without Div or Sigmoid (both reachable)
+        // prefers LowerTanhDiv (depth 2: Div -> Reciprocal) over LowerTanhSigmoid (depth 3: Sigmoid -> Exp -> Floor)
+        const hyperbolicNoDivIsa: TargetProfile = {
+            name: "hyperbolic-no-div",
+            description: "Scalar CGRA + native Sinh/Cosh (no Div, no Sigmoid)",
+            nativePrimitives: new Set([
+                ...BUILTIN_TARGET_PROFILES["scalar-cgra"].nativePrimitives,
+                "Sinh",
+                "Cosh",
+            ]),
+        };
+        const tanhDepth = buildTanhGraph("tanh_d");
+        const depthReport = new OnnxGraphTransformer({
+            targetProfile: hyperbolicNoDivIsa,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(tanhDepth);
+        expect(
+            depthReport.history.getHistory().some((p) => p.meta?.recipeName === "LowerTanhDiv"),
+        ).toBe(true);
+        expect(collectAllOpTypes(tanhDepth).has("Sinh")).toBe(true);
+        expect(collectAllOpTypes(tanhDepth).has("Cosh")).toBe(true);
+        for (const opType of collectAllOpTypes(tanhDepth)) {
+            expect(hyperbolicNoDivIsa.nativePrimitives.has(opType)).toBe(true);
+        }
+
+        // 2. Sqrt: arithmetic-only {Add, Mul, Div} ISA (no Where/Less/Greater) selects LowerSqrt
+        const gSqrt = OnnxGraph.create();
+        const sb = new GraphBuilder(gSqrt, "sqrt_isa");
+        const sx = sb.createTensor("X", DataType.FLOAT, [4], "input");
+        const [sy] = sb.createOp("Sqrt", [sx], {}, [{ type: DataType.FLOAT, shape: [4] }]);
+        if (sy.is(TensorNode)) sy.as(TensorNode).setType("output");
+
+        const arithOnlyIsa: TargetProfile = {
+            name: "arith-only",
+            description: "Arithmetic-only ISA without compare/select",
+            nativePrimitives: new Set(["Add", "Mul", "Div"]),
+        };
+        const sqrtReport = new OnnxGraphTransformer({
+            targetProfile: arithOnlyIsa,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(gSqrt);
+        const sqrtOps = collectAllOpTypes(gSqrt);
+        expect(sqrtOps.has("Where")).toBe(false);
+        expect(sqrtOps.has("Div")).toBe(true);
+        expect(
+            sqrtReport.history.getHistory().some((p) => p.meta?.recipeName === "LowerSqrt"),
+        ).toBe(true);
+
+        // 3. Pow: dynamic getProducedOps keeps Pow(x, 2) on LowerPowSmallInt (Mul),
+        //    while Pow(x, 0.5) switches to LowerPow (Exp/Log/Mul) when Exp/Log are native and Sqrt is not
+        const buildPowGraph = (expVal: number, prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const x = b.createTensor("X", DataType.FLOAT, [4], "input");
+            const e = b.createConstant("e", makeTensorProto(DataType.FLOAT, [], [expVal]));
+            const [y] = b.createOp("Pow", [x, e], {}, [{ type: DataType.FLOAT, shape: [4] }]);
+            if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+            return g;
+        };
+
+        const expLogIsa: TargetProfile = {
+            name: "exp-log-dsp",
+            description: "DSP with native Mul, Exp, Log (no Sqrt)",
+            nativePrimitives: new Set(["Mul", "Exp", "Log"]),
+        };
+
+        const pow2Graph = buildPowGraph(2, "p2");
+        const pow2Report = new OnnxGraphTransformer({
+            targetProfile: expLogIsa,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(pow2Graph);
+        expect(collectAllOpTypes(pow2Graph)).toEqual(new Set(["Mul"]));
+        expect(
+            pow2Report.history.getHistory().some((p) => p.meta?.recipeName === "LowerPowSmallInt"),
+        ).toBe(true);
+
+        const powHalfGraph = buildPowGraph(0.5, "p05");
+        const powHalfReport = new OnnxGraphTransformer({
+            targetProfile: expLogIsa,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(powHalfGraph);
+        const powHalfOps = collectAllOpTypes(powHalfGraph);
+        expect(powHalfOps.has("Exp")).toBe(true);
+        expect(powHalfOps.has("Log")).toBe(true);
+        expect(powHalfOps.has("Sqrt")).toBe(false);
+        expect(
+            powHalfReport.history.getHistory().some((p) => p.meta?.recipeName === "LowerPow"),
+        ).toBe(true);
+
+        // 4. Loop-free ISA avoids emitting Loop for static RNN (selects unrolled LowerRNN over LowerRNNLoop)
+        const buildStaticRnnGraph = (prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const x = b.createTensor("X", DataType.FLOAT, [2, 1, 3], "input");
+            const w = b.createConstant(
+                "W",
+                makeTensorProto(DataType.FLOAT, [1, 2, 3], [0.1, 0.2, 0.3, -0.1, 0.2, -0.2]),
+            );
+            const r = b.createConstant(
+                "R",
+                makeTensorProto(DataType.FLOAT, [1, 2, 2], [0.2, -0.1, 0.1, 0.3]),
+            );
+            const [y, yh] = b.createOp("RNN", [x, w, r], { hidden_size: 2 }, [
+                { type: DataType.FLOAT, shape: [2, 1, 1, 2] },
+                { type: DataType.FLOAT, shape: [1, 1, 2] },
+            ]);
+            if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+            if (yh.is(TensorNode)) yh.as(TensorNode).setType("output");
+            return g;
+        };
+
+        const loopFreeIsa: TargetProfile = {
+            name: "loop-free-dfg",
+            description: "Combinational spatial DFG without Loop support",
+            nativePrimitives: new Set([
+                "MatMul",
+                "Add",
+                "Mul",
+                "Tanh",
+                "Slice",
+                "Concat",
+                "Transpose",
+                "Reshape",
+                "Squeeze",
+                "Unsqueeze",
+                "Identity",
+            ]),
+        };
+        const rnnUnrolled = buildStaticRnnGraph("rnn_nf");
+        const rnnReport = new OnnxGraphTransformer({
+            targetProfile: loopFreeIsa,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(rnnUnrolled);
+        expect(collectAllOpTypes(rnnUnrolled).has("Loop")).toBe(false);
+        expect(rnnReport.history.getHistory().some((p) => p.meta?.recipeName === "LowerRNN")).toBe(
+            true,
+        );
+    });
+
+    it("guides LoopChainFinder recipe selection toward target-native loop recipes", () => {
+        const g = OnnxGraph.create();
+        const b = new GraphBuilder(g, "lcf_isa");
+        const a = b.createTensor("A", DataType.FLOAT, [4, 4], "input");
+        const c = b.createTensor("B", DataType.FLOAT, [4, 4], "input");
+        const [y] = b.createOp("MatMul", [a, c], {}, [{ type: DataType.FLOAT, shape: [4, 4] }]);
+        if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+        const mmOp = g.getOperationNodes().toArray()[0];
+
+        const makeStubRecipe = (
+            name: string,
+            priority: number,
+            producedOps: string[],
+        ): LoopLoweringRecipe => ({
+            name,
+            targetOp: "MatMul",
+            phase: "loop-lowering",
+            precision: "exact",
+            priority,
+            shapeSupport: "static",
+            exposesControlFlow: true,
+            exposesDataAccess: true,
+            producedOps,
+            match: (op) => op.type === "MatMul",
+            apply: () => a,
+        });
+
+        const highPrioNonNative = makeStubRecipe("HighPrioWithDiv", 90, [
+            "Loop",
+            "Add",
+            "Mul",
+            "Div",
+        ]);
+        const lowPrioNative = makeStubRecipe("LowPrioIsaNative", 20, ["Loop", "Add", "Mul"]);
+
+        const noDivProfile: TargetProfile = {
+            name: "no-div-cgra",
+            description: "CGRA with Loop/Add/Mul only (no Div)",
+            nativePrimitives: new Set(["Loop", "Add", "Mul"]),
+        };
+
+        // Without targetProfile: static priority wins
+        const finderDefault = new LoopChainFinder(
+            { coalesce: true, fuse: false, indexingMode: IndexingMode.Pointer },
+            [highPrioNonNative, lowPrioNative],
+        );
+        expect(finderDefault.getRecipeFor(mmOp)?.name).toBe("HighPrioWithDiv");
+
+        // With targetProfile: ISA-closed recipe wins despite lower static priority
+        const finderGuided = new LoopChainFinder(
+            {
+                coalesce: true,
+                fuse: false,
+                indexingMode: IndexingMode.Pointer,
+                targetProfile: noDivProfile,
+            },
+            [highPrioNonNative, lowPrioNative],
+        );
+        expect(finderGuided.getRecipeFor(mmOp)?.name).toBe("LowPrioIsaNative");
+
+        // Explicit Schedule.useRecipe override still takes precedence over ISA guidance
+        const finderOverride = new LoopChainFinder(
+            {
+                coalesce: true,
+                fuse: false,
+                indexingMode: IndexingMode.Pointer,
+                targetProfile: noDivProfile,
+                schedule: new Schedule().useRecipe("MatMul", "HighPrioWithDiv").toConfig(),
+            },
+            [highPrioNonNative, lowPrioNative],
+        );
+        expect(finderOverride.getRecipeFor(mmOp)?.name).toBe("HighPrioWithDiv");
+    });
+
+    it("respects TargetProfile dtype/native checks and Schedule in MatrixTileLoweringPass", () => {
+        const buildMatMul8x8 = (dtype: DataType, prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const a = b.createTensor("A", dtype, [8, 8], "input");
+            const c = b.createTensor("B", dtype, [8, 8], "input");
+            const [y] = b.createOp("MatMul", [a, c], {}, [{ type: dtype, shape: [8, 8] }]);
+            if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+            return g;
+        };
+
+        const hybridMatMulProfile: TargetProfile = {
+            name: "int8-native-fp32-tiled",
+            description: "Native INT8 MatMul; FP32 MatMul lowers to [4,4,4] matrix tiles",
+            nativePrimitives: new Set([
+                "MatMul",
+                "Add",
+                "Loop",
+                "Gather",
+                "ScatterElements",
+                "Reshape",
+                "Pad",
+                "Transpose",
+                "Slice",
+                "Identity",
+            ]),
+            nativeTensorOps: new Set(["MatMul"]),
+            nativeOpDataTypes: {
+                MatMul: new Set([DataType.INT8]),
+            },
+            matrixTile: [4, 4, 4],
+        };
+
+        // INT8 MatMul is native for loop lowering -> MatrixTileLoweringPass skips it
+        const gInt8 = buildMatMul8x8(DataType.INT8, "mt_i8");
+        new OnnxGraphTransformer({
+            targetProfile: hybridMatMulProfile,
+            canonicalize: false,
+            loopLowering: true,
+            optimize: false,
+        }).apply(gInt8);
+        expect(collectAllOpTypes(gInt8).has("MatMul")).toBe(true);
+        expect(collectAllOpTypes(gInt8).has("Loop")).toBe(false);
+
+        // FP32 MatMul is NOT native -> MatrixTileLoweringPass tiles it into [4,4,4] Loops
+        const gFp32 = buildMatMul8x8(DataType.FLOAT, "mt_f32");
+        new OnnxGraphTransformer({
+            targetProfile: hybridMatMulProfile,
+            canonicalize: false,
+            loopLowering: true,
+            optimize: false,
+        }).apply(gFp32);
+        expect(collectAllOpTypes(gFp32).has("Loop")).toBe(true);
+
+        // Schedule.stopAt("MatMul", "canonicalization") prevents MatrixTileLoweringPass from tiling
+        const gStopped = buildMatMul8x8(DataType.FLOAT, "mt_stop");
+        new OnnxGraphTransformer({
+            targetProfile: hybridMatMulProfile,
+            canonicalize: false,
+            loopLowering: true,
+            optimize: false,
+            schedule: new Schedule().stopAt("MatMul", "canonicalization"),
+        }).apply(gStopped);
+        expect(collectAllOpTypes(gStopped).has("MatMul")).toBe(true);
+        expect(collectAllOpTypes(gStopped).has("Loop")).toBe(false);
+    });
+
+    it("respects TargetProfile native Expand in PostLoopLoweringPass.lowerZeroFillExpands", () => {
+        const buildZeroExpandGraph = (prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const z = b.createConstant("zero", makeTensorProto(DataType.FLOAT, [], [0]));
+            const sh = b.createConstant("sh", int64Vec([2, 4]));
+            const [y] = b.createOp("Expand", [z, sh], {}, [
+                { type: DataType.FLOAT, shape: [2, 4] },
+            ]);
+            if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+            return g;
+        };
+
+        const nativeExpandProfile: TargetProfile = {
+            name: "native-expand-npu",
+            description: "NPU with native Expand and no ConstantOfShape",
+            nativePrimitives: new Set(["Expand", "Add", "Mul"]),
+            nativeTensorOps: new Set(["Expand"]),
+        };
+
+        const gNative = buildZeroExpandGraph("exp_nat");
+        const passNative = new PostLoopLoweringPass({
+            loopLowering: true,
+            coalesce: true,
+            fuse: true,
+            indexingMode: IndexingMode.Pointer,
+            useScanOutputs: false,
+            fuseMultiOutput: false,
+            targetProfile: nativeExpandProfile,
+        });
+        expect(passNative.run(gNative, new HistoryManager(gNative))).toBe(false);
+        expect(collectAllOpTypes(gNative).has("Expand")).toBe(true);
+        expect(collectAllOpTypes(gNative).has("ConstantOfShape")).toBe(false);
+
+        // Under scalar-cgra (Expand not native), zero-fill Expand still lowers to ConstantOfShape
+        const gScalar = buildZeroExpandGraph("exp_cgra");
+        const passScalar = new PostLoopLoweringPass({
+            loopLowering: true,
+            coalesce: true,
+            fuse: true,
+            indexingMode: IndexingMode.Pointer,
+            useScanOutputs: false,
+            fuseMultiOutput: false,
+            targetProfile: BUILTIN_TARGET_PROFILES["scalar-cgra"],
+        });
+        expect(passScalar.run(gScalar, new HistoryManager(gScalar))).toBe(true);
+        expect(collectAllOpTypes(gScalar).has("Expand")).toBe(false);
+        expect(collectAllOpTypes(gScalar).has("ConstantOfShape")).toBe(true);
+    });
+
+    it("supports recipeSelection toggle ('isa-guided' default vs 'priority' fallback) on TargetProfile, options, and CLI", async () => {
+        const buildTanh = (prefix: string): OnnxGraph.Class => {
+            const g = OnnxGraph.create();
+            const b = new GraphBuilder(g, prefix);
+            const x = b.createTensor("X", DataType.FLOAT, [4], "input");
+            const [y] = b.createOp("Tanh", [x], {}, [{ type: DataType.FLOAT, shape: [4] }]);
+            if (y.is(TensorNode)) y.as(TensorNode).setType("output");
+            return g;
+        };
+
+        // Profile with native Sinh/Cosh/Div/Sigmoid/Add/Mul, configured with recipeSelection: "priority"
+        const priorityProfile: TargetProfile = {
+            name: "hyperbolic-priority",
+            description: "Uses ISA as stopping boundary only (pure static priority selection)",
+            nativePrimitives: new Set(["Sinh", "Cosh", "Div", "Add", "Mul"]),
+            recipeSelection: "priority",
+        };
+
+        // 1. Profile-level "priority" reproduces old static-priority selection (LowerTanhSigmoid > LowerTanhDiv)
+        const gPrio = buildTanh("rs_prio");
+        const rPrio = new OnnxGraphTransformer({
+            targetProfile: priorityProfile,
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(gPrio);
+        expect(
+            rPrio.history.getHistory().some((p) => p.meta?.recipeName === "LowerTanhSigmoid"),
+        ).toBe(true);
+        expect(collectAllOpTypes(gPrio).has("Sinh")).toBe(false);
+
+        // 2. Options-level recipeSelection: "isa-guided" overrides profile's "priority"
+        const gGuidedOverride = buildTanh("rs_guided_ov");
+        const rGuidedOverride = new OnnxGraphTransformer({
+            targetProfile: priorityProfile,
+            recipeSelection: "isa-guided",
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(gGuidedOverride);
+        expect(
+            rGuidedOverride.history.getHistory().some((p) => p.meta?.recipeName === "LowerTanhDiv"),
+        ).toBe(true);
+        expect(collectAllOpTypes(gGuidedOverride).has("Sinh")).toBe(true);
+
+        // 3. Options-level recipeSelection: "priority" overrides default "isa-guided"
+        const defaultIsaProfile: TargetProfile = {
+            name: "hyperbolic-default",
+            description: "Default isa-guided when recipeSelection is omitted",
+            nativePrimitives: new Set(["Sinh", "Cosh", "Div", "Add", "Mul"]),
+        };
+        const gPrioOverride = buildTanh("rs_prio_ov");
+        const rPrioOverride = new OnnxGraphTransformer({
+            targetProfile: defaultIsaProfile,
+            recipeSelection: "priority",
+            canonicalize: true,
+            loopLowering: false,
+            optimize: false,
+        }).applyWithReport(gPrioOverride);
+        expect(
+            rPrioOverride.history
+                .getHistory()
+                .some((p) => p.meta?.recipeName === "LowerTanhSigmoid"),
+        ).toBe(true);
+
+        // 4. LoopChainFinder respects recipeSelection: "priority"
+        const gMm = OnnxGraph.create();
+        const mb = new GraphBuilder(gMm, "rs_lcf");
+        const a = mb.createTensor("A", DataType.FLOAT, [4, 4], "input");
+        const c = mb.createTensor("B", DataType.FLOAT, [4, 4], "input");
+        const [mmOut] = mb.createOp("MatMul", [a, c], {}, [
+            { type: DataType.FLOAT, shape: [4, 4] },
+        ]);
+        if (mmOut.is(TensorNode)) mmOut.as(TensorNode).setType("output");
+        const mmOp = gMm.getOperationNodes().toArray()[0];
+
+        const makeStub = (
+            name: string,
+            priority: number,
+            producedOps: string[],
+        ): LoopLoweringRecipe => ({
+            name,
+            targetOp: "MatMul",
+            phase: "loop-lowering",
+            precision: "exact",
+            priority,
+            shapeSupport: "static",
+            exposesControlFlow: true,
+            exposesDataAccess: true,
+            producedOps,
+            match: (op) => op.type === "MatMul",
+            apply: () => a,
+        });
+        const stubs = [
+            makeStub("HighPrioWithDiv", 90, ["Loop", "Add", "Mul", "Div"]),
+            makeStub("LowPrioIsaNative", 20, ["Loop", "Add", "Mul"]),
+        ];
+        const noDivProfile: TargetProfile = {
+            name: "no-div-cgra",
+            description: "CGRA without Div",
+            nativePrimitives: new Set(["Loop", "Add", "Mul"]),
+        };
+        const finderPrio = new LoopChainFinder(
+            {
+                coalesce: true,
+                fuse: false,
+                indexingMode: IndexingMode.Pointer,
+                targetProfile: noDivProfile,
+                recipeSelection: "priority",
+            },
+            stubs,
+        );
+        expect(finderPrio.getRecipeFor(mmOp)?.name).toBe("HighPrioWithDiv");
+
+        // 5. CLI flag --recipeSelection priority parses cleanly
+        const parsed = await CliParser.parse([
+            "model.onnx",
+            "--targetProfile",
+            "scalar-cgra",
+            "--recipeSelection",
+            "priority",
+        ]);
+        expect(CliParser.toDecompositionOptions(parsed).recipeSelection).toBe("priority");
     });
 });

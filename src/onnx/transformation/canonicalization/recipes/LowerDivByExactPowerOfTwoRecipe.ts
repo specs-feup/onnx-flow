@@ -6,6 +6,7 @@ import { DataType } from "../../../ir/OnnxTypes.js";
 import { readTensorData } from "../../../utils/index.js";
 import {
     applyDivByReciprocalConstant,
+    getDivByConstantProducedOps,
     isExactPowerOfTwoFloat,
 } from "./LowerDivByConstantRecipe.js";
 
@@ -46,6 +47,10 @@ export class LowerDivByExactPowerOfTwoRecipe implements DecompositionRecipe {
         const vals = readTensorData(B);
         if (!vals || vals.length === 0) return false;
         return vals.every((v) => isExactPowerOfTwoFloat(v, dt));
+    }
+
+    getProducedOps(op: OperationNode.Class): readonly string[] {
+        return getDivByConstantProducedOps(op);
     }
 
     apply(op: OperationNode.Class, builder: GraphBuilder): void {

@@ -9,6 +9,7 @@ import type { IndexingMode, RecipeFilterOptions } from "../../../DecompositionOp
 import {
     isOpNativeForCanonicalization,
     isOpNativeForLoopLowering,
+    type RecipeSelectionStrategy,
     type TargetProfile,
 } from "../TargetProfile.js";
 import {
@@ -46,6 +47,7 @@ export interface PostLoopLoweringOptions {
     nativeTensorOps?: ReadonlySet<string>;
     targetProfile?: TargetProfile;
     recipeFilter?: RecipeFilterOptions;
+    recipeSelection?: RecipeSelectionStrategy;
 }
 
 /**
@@ -125,6 +127,9 @@ export class PostLoopLoweringPass implements GraphPass {
                 ...(this.options.recipeFilter !== undefined
                     ? { recipeFilter: this.options.recipeFilter }
                     : {}),
+                ...(this.options.recipeSelection !== undefined
+                    ? { recipeSelection: this.options.recipeSelection }
+                    : {}),
             });
             if (canonPass.run(graph, historyManager)) {
                 changed = true;
@@ -149,6 +154,9 @@ export class PostLoopLoweringPass implements GraphPass {
                         : {}),
                     ...(this.options.recipeFilter !== undefined
                         ? { recipeFilter: this.options.recipeFilter }
+                        : {}),
+                    ...(this.options.recipeSelection !== undefined
+                        ? { recipeSelection: this.options.recipeSelection }
                         : {}),
                 });
                 if (loopPass.run(graph, historyManager)) {
@@ -202,6 +210,19 @@ export class PostLoopLoweringPass implements GraphPass {
         return vals !== undefined && vals.length > 0 && vals.every((v) => v === 0);
     }
 
+    private isExpandNative(op: OperationNode.Class): boolean {
+        if (this.options.targetProfile !== undefined) {
+            return (
+                isOpNativeForLoopLowering(this.options.targetProfile, op) ||
+                isOpNativeForCanonicalization(this.options.targetProfile, op)
+            );
+        }
+        return (
+            this.options.nativeTensorOps?.has("Expand") === true ||
+            this.options.nativePrimitives?.has("Expand") === true
+        );
+    }
+
     private hasPostLoopTarget(graph: OnnxGraph.Class): boolean {
         return graph
             .getOperationNodes()
@@ -223,7 +244,9 @@ export class PostLoopLoweringPass implements GraphPass {
                     if (isNative) return false;
                     return this.isFloatType(op.getInputs()?.[0]?.literalType) && this.isNon0DOp(op);
                 }
-                return op.type === "Expand" && !this.isZeroFillExpand(op);
+                return (
+                    op.type === "Expand" && !this.isZeroFillExpand(op) && !this.isExpandNative(op)
+                );
             });
     }
 
@@ -238,7 +261,13 @@ export class PostLoopLoweringPass implements GraphPass {
                     return false;
                 }
                 if (!this.isNon0DOp(op)) return false;
-                if (op.type === "Pad") return true;
+                if (op.type === "Pad") {
+                    const isNative =
+                        this.options.targetProfile !== undefined
+                            ? isOpNativeForLoopLowering(this.options.targetProfile, op)
+                            : this.options.nativeTensorOps?.has("Pad") === true;
+                    return !isNative;
+                }
                 const cat = registry.get(op.type, opset)?.category;
                 return (
                     cat === OpCategory.ElementWise &&
@@ -249,7 +278,8 @@ export class PostLoopLoweringPass implements GraphPass {
 
     /**
      * Replaces zero-fill `Expand(zeros, shape)` carry-buffer allocations with
-     * native `ConstantOfShape` (+ optional `Cast` for non-float element types).
+     * native `ConstantOfShape` (+ optional `Cast` for non-float element types),
+     * skipping `Expand` ops marked native by the active `TargetProfile`.
      */
     private lowerZeroFillExpands(graph: OnnxGraph.Class, historyManager: HistoryManager): boolean {
         let changed = false;
@@ -257,7 +287,7 @@ export class PostLoopLoweringPass implements GraphPass {
         const expandOps = graph
             .getOperationNodes()
             .toArray()
-            .filter((op) => this.isZeroFillExpand(op));
+            .filter((op) => this.isZeroFillExpand(op) && !this.isExpandNative(op));
         if (expandOps.length === 0) return false;
 
         const scopePrefix = `post_loop_exp_${++nextPostLoopScopeId}`;
