@@ -119,6 +119,14 @@ export type EdgeSnapshot = {
     shape: KnownShape | Shape;
 };
 
+function resolveValueNode(node: BaseNode.Class | undefined): ValueNode | undefined {
+    if (node === undefined) return undefined;
+    if (node.is(TensorNode)) return node.as(TensorNode);
+    if (node.is(ConstantNode)) return node.as(ConstantNode);
+    if (node.is(RegionArgumentNode)) return node.as(RegionArgumentNode);
+    return undefined;
+}
+
 export function restoreSnapshot(graph: OnnxGraph.Class, snap: NodeSnapshot): BaseNode.Class {
     if (snap.kind === "TensorNode") {
         return graph
@@ -137,10 +145,10 @@ export function restoreSnapshot(graph: OnnxGraph.Class, snap: NodeSnapshot): Bas
             .addNode(snap.id)
             .init(new ConstantNode.Builder(snap.proto, snap.isInput, snap.metadata));
     } else if (snap.kind === "OperationNode") {
-        // Re-resolve inputs from the graph using their string IDs
+        // Re-resolve typed ValueNode inputs from the graph using their string IDs
         const resolvedInputs = snap.inputs
-            .map((id) => graph.getNodeById(id) as ValueNode)
-            .filter(Boolean);
+            .map((id) => resolveValueNode(findNodeRecursively(graph, id)))
+            .filter((n): n is ValueNode => n !== undefined);
         return graph
             .addNode(snap.id)
             .init(
@@ -232,8 +240,8 @@ export class UpdateNodeInputsAction implements GraphAction {
         const node = findNodeRecursively(graph, this.nodeId)?.tryAs(OperationNode);
         if (node) {
             const resolved = this.newInputs
-                .map((id) => findNodeRecursively(graph, id) as ValueNode)
-                .filter(Boolean);
+                .map((id) => resolveValueNode(findNodeRecursively(graph, id)))
+                .filter((n): n is ValueNode => n !== undefined);
             node.setInputs(resolved);
         }
     }
@@ -242,8 +250,8 @@ export class UpdateNodeInputsAction implements GraphAction {
         const node = findNodeRecursively(graph, this.nodeId)?.tryAs(OperationNode);
         if (node) {
             const resolved = this.oldInputs
-                .map((id) => findNodeRecursively(graph, id) as ValueNode)
-                .filter(Boolean);
+                .map((id) => resolveValueNode(findNodeRecursively(graph, id)))
+                .filter((n): n is ValueNode => n !== undefined);
             node.setInputs(resolved);
         }
     }
@@ -345,6 +353,151 @@ export class MutationPatch {
             }
         }
         return touched;
+    }
+
+    /**
+     * Returns the set of node IDs whose net existence or internal state (inputs) is mutated
+     * by this patch (net-created nodes, net-removed nodes, and pre-existing ops modified by
+     * `UpdateNodeInputsAction`). Excludes pre-existing read-only fan-out inputs and transient
+     * scratch nodes that were both created and removed within the same patch.
+     */
+    public getOwnedNodeIds(): Set<string> {
+        const added = new Set<string>();
+        const removed = new Set<string>();
+        const updated = new Set<string>();
+        for (const action of this.actions) {
+            if (action instanceof AddNodeAction) {
+                added.add(action.snapshot.id);
+            } else if (action instanceof RemoveNodeAction) {
+                removed.add(action.snapshot.id);
+            } else if (action instanceof UpdateNodeInputsAction) {
+                updated.add(action.nodeId);
+            }
+        }
+        const owned = new Set<string>();
+        for (const id of added) {
+            if (!removed.has(id)) owned.add(id);
+        }
+        for (const id of removed) {
+            if (!added.has(id)) owned.add(id);
+        }
+        for (const id of updated) {
+            if (!added.has(id) && !removed.has(id)) owned.add(id);
+        }
+        return owned;
+    }
+
+    /**
+     * Returns IDs of transient scratch nodes that were both created and removed within this
+     * patch (net effect: absent before and absent after the patch).
+     */
+    private getEphemeralNodeIds(): Set<string> {
+        const added = new Set<string>();
+        const ephemeral = new Set<string>();
+        for (const action of this.actions) {
+            if (action instanceof AddNodeAction) {
+                added.add(action.snapshot.id);
+            } else if (action instanceof RemoveNodeAction && added.has(action.snapshot.id)) {
+                ephemeral.add(action.snapshot.id);
+            }
+        }
+        return ephemeral;
+    }
+
+    /** Returns directed edge keys (`sourceId -> targetId`) added or removed on non-ephemeral nodes. */
+    public getWrittenEdgeKeys(): Set<string> {
+        const ephemeral = this.getEphemeralNodeIds();
+        const keys = new Set<string>();
+        for (const action of this.actions) {
+            if (action instanceof AddEdgeAction || action instanceof RemoveEdgeAction) {
+                if (ephemeral.has(action.sourceId) || ephemeral.has(action.targetId)) continue;
+                keys.add(`${action.sourceId}->${action.targetId}`);
+            }
+        }
+        return keys;
+    }
+
+    /**
+     * Returns all nested control-flow region subgraphs owned by `OperationNode`s created
+     * or removed by this patch.
+     */
+    public getOwnedRegions(): Set<OnnxGraph.Class> {
+        const regions = new Set<OnnxGraph.Class>();
+        const collectSubgraphs = (graph: OnnxGraph.Class): void => {
+            if (regions.has(graph)) return;
+            regions.add(graph);
+            const meta = getSubgraphMeta(graph);
+            if (!meta.hasNestedRegions) return;
+            for (const op of meta.regionOps) {
+                for (const sub of op.regions) {
+                    collectSubgraphs(sub as OnnxGraph.Class);
+                }
+            }
+        };
+        for (const action of this.actions) {
+            if (
+                (action instanceof AddNodeAction || action instanceof RemoveNodeAction) &&
+                action.snapshot.kind === "OperationNode"
+            ) {
+                for (const sub of action.snapshot.regions) {
+                    collectSubgraphs(sub);
+                }
+            }
+        }
+        return regions;
+    }
+
+    /**
+     * Returns `true` when `laterPatch` depends on or conflicts with this patch such that
+     * selectively reverting this patch while keeping `laterPatch` applied would be unsafe.
+     *
+     * Allows independent patches that merely read the same shared fan-out input/constant
+     * or reuse transient scratch IDs to commute cleanly, while catching RAW, WAR, WAW,
+     * live ID collisions, edge collisions, and nested-region parent/child dependencies.
+     */
+    public conflictsWith(laterPatch: MutationPatch): boolean {
+        const earlierEphemeral = this.getEphemeralNodeIds();
+        const laterEphemeral = laterPatch.getEphemeralNodeIds();
+
+        const earlierOwned = this.getOwnedNodeIds();
+        const laterTouched = laterPatch.getTouchedNodeIds();
+        for (const id of earlierOwned) {
+            if (!laterEphemeral.has(id) && laterTouched.has(id)) return true;
+        }
+
+        const laterOwned = laterPatch.getOwnedNodeIds();
+        const earlierTouched = this.getTouchedNodeIds();
+        for (const id of laterOwned) {
+            if (!earlierEphemeral.has(id) && earlierTouched.has(id)) return true;
+        }
+
+        // Reverting this patch temporarily recreates its ephemeral scratch IDs: block if
+        // `laterPatch` left a live node with the same ID in the graph.
+        if (earlierEphemeral.size > 0) {
+            for (const id of laterPatch.getAddedNodeIds()) {
+                if (!laterEphemeral.has(id) && earlierEphemeral.has(id)) return true;
+            }
+        }
+
+        const earlierEdges = this.getWrittenEdgeKeys();
+        const laterEdges = laterPatch.getWrittenEdgeKeys();
+        for (const edgeKey of earlierEdges) {
+            if (laterEdges.has(edgeKey)) return true;
+        }
+
+        const laterTargetGraph = getPatchTargetGraph(laterPatch);
+        if (laterTargetGraph !== undefined && this.getOwnedRegions().has(laterTargetGraph)) {
+            return true;
+        }
+        const earlierTargetGraph = getPatchTargetGraph(this);
+        if (
+            earlierTargetGraph !== undefined &&
+            laterPatch.getOwnedRegions().has(earlierTargetGraph)
+        ) {
+            return true;
+        }
+
+        return false;
     }
 
     /** Resolves predecessor operation node IDs & op types replaced by this patch. */

@@ -65,6 +65,6 @@ export class LowerHardSigmoidRecipe implements DecompositionRecipe {
 
         // Replace original output with the new Max output
         builder.replaceAllUsesWith(Y, maxOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

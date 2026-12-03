@@ -52,6 +52,6 @@ export class LowerAcoshRecipe implements DecompositionRecipe {
         const LogOut = builder.createOp("Log", [AddFinal], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, LogOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

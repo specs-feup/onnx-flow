@@ -49,6 +49,6 @@ export class LowerSwishRecipe implements DecompositionRecipe {
         const [out] = builder.createOp("Mul", [X, sigOut], {}, expected);
 
         builder.replaceAllUsesWith(Y, out);
-        op.remove();
+        builder.removeNode(op);
     }
 }

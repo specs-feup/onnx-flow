@@ -35,6 +35,6 @@ export class LowerOrRecipe implements DecompositionRecipe {
         const notAndOut = builder.createOp("Not", [andOut], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, notAndOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

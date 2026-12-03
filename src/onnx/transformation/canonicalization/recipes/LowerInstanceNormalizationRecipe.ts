@@ -94,6 +94,6 @@ export class LowerInstanceNormalizationRecipe implements DecompositionRecipe {
         const finalOut = builder.createOp("Add", [scaled, BU], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, finalOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

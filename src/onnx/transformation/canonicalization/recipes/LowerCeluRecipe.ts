@@ -61,6 +61,6 @@ export class LowerCeluRecipe implements DecompositionRecipe {
         const addOut = builder.createOp("Add", [maxOut, minOut], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, addOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

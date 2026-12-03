@@ -73,6 +73,6 @@ export class LowerSqrtRecipe implements DecompositionRecipe {
             currentTerm = y1;
         }
         builder.replaceAllUsesWith(Y, currentTerm);
-        op.remove();
+        builder.removeNode(op);
     }
 }

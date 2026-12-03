@@ -58,6 +58,6 @@ export class LowerAsinRecipe implements DecompositionRecipe {
         const asinApprox = builder.createOp("Add", [sum1, x5Term], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, asinApprox);
-        op.remove();
+        builder.removeNode(op);
     }
 }

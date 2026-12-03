@@ -83,6 +83,6 @@ export class LowerCosRecipe implements DecompositionRecipe {
         }
 
         builder.replaceAllUsesWith(Y, currentSum);
-        op.remove();
+        builder.removeNode(op);
     }
 }

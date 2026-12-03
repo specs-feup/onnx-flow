@@ -96,6 +96,6 @@ export class LowerRMSNormalizationRecipe implements DecompositionRecipe {
         ]);
 
         builder.replaceAllUsesWith(Y, finalOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

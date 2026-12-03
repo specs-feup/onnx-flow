@@ -82,6 +82,6 @@ export class LowerRoundAddRecipe implements DecompositionRecipe {
         const roundOut = builder.createOp("Add", [floorOut, addTerm], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, roundOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

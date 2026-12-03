@@ -58,6 +58,6 @@ export class LowerAtanRecipe implements DecompositionRecipe {
         const atanApprox = builder.createOp("Add", [sub1, x5Term], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, atanApprox);
-        op.remove();
+        builder.removeNode(op);
     }
 }

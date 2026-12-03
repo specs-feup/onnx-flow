@@ -75,6 +75,6 @@ export class LowerLogPCRecipe implements DecompositionRecipe {
         const finalMul = builder.createOp("Mul", [currentSum, twoConst], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, finalMul);
-        op.remove();
+        builder.removeNode(op);
     }
 }

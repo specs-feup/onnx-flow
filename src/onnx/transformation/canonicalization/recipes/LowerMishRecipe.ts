@@ -38,6 +38,6 @@ export class LowerMishRecipe implements DecompositionRecipe {
         const mulOut = builder.createOp("Mul", [X, tanhOut], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, mulOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

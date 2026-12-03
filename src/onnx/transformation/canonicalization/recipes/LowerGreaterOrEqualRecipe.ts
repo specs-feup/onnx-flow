@@ -49,6 +49,6 @@ export class LowerGreaterOrEqualRecipe implements DecompositionRecipe {
         const OrOut = builder.createOp("Or", [GreaterOut, EqualOut], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, OrOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

@@ -52,6 +52,6 @@ export class LowerAcosRecipe implements DecompositionRecipe {
         )[0];
 
         builder.replaceAllUsesWith(Y, acosOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

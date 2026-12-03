@@ -52,6 +52,6 @@ export class LowerAtanhRecipe implements DecompositionRecipe {
         const MulOut = builder.createOp("Mul", [halfConst, LogOut], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, MulOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

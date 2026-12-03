@@ -44,6 +44,6 @@ export class LowerMinRecipe implements DecompositionRecipe {
         const WhereOut = builder.createOp("Where", [LessOut, A, B], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, WhereOut);
-        node.remove();
+        builder.removeNode(node);
     }
 }

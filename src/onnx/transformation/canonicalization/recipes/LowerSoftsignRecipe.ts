@@ -48,6 +48,6 @@ export class LowerSoftsignRecipe implements DecompositionRecipe {
         const DivOut = builder.createOp("Div", [A, AddOut], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, DivOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

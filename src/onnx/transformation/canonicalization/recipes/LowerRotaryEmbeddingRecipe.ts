@@ -257,6 +257,6 @@ export class LowerRotaryEmbeddingRecipe implements DecompositionRecipe {
         }
 
         builder.replaceAllUsesWith(Y, finalOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

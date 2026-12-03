@@ -124,6 +124,6 @@ export class LowerSpaceToDepthRecipe implements DecompositionRecipe {
         ]);
 
         builder.replaceAllUsesWith(Y, out);
-        op.remove();
+        builder.removeNode(op);
     }
 }

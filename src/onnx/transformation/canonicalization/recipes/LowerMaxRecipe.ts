@@ -44,6 +44,6 @@ export class LowerMaxRecipe implements DecompositionRecipe {
         const WhereOut = builder.createOp("Where", [GreaterOut, A, B], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, WhereOut);
-        node.remove();
+        builder.removeNode(node);
     }
 }

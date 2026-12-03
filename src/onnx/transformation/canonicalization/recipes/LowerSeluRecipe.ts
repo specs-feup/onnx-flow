@@ -63,6 +63,6 @@ export class LowerSeluRecipe implements DecompositionRecipe {
         const whereOut = builder.createOp("Where", [goeOut, finalOut, mulOut2], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, whereOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

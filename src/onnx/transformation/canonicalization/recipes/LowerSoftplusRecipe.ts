@@ -42,6 +42,6 @@ export class LowerSoftplusRecipe implements DecompositionRecipe {
         const logOut = builder.createOp("Log", [addOut], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, logOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

@@ -43,6 +43,6 @@ export class LowerIsInfRecipe implements DecompositionRecipe {
         const EqualOut = builder.createOp("Equal", [AbsOut, INF], {}, boolOutput)[0];
 
         builder.replaceAllUsesWith(Y, EqualOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

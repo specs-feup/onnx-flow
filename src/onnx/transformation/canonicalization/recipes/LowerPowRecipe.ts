@@ -44,6 +44,6 @@ export class LowerPowRecipe implements DecompositionRecipe {
         const ExpOut = builder.createOp("Exp", [MulOut], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, ExpOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

@@ -48,6 +48,6 @@ export class LowerAbsRecipe implements DecompositionRecipe {
         const WhereOut = builder.createOp("Where", [GreaterOut, A, NegOut], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, WhereOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

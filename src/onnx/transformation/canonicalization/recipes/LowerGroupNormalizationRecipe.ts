@@ -257,6 +257,6 @@ export class LowerGroupNormalizationRecipe implements DecompositionRecipe {
 
         // 9. Replace original GroupNormalization uses and remove the node
         builder.replaceAllUsesWith(Y, curOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

@@ -75,6 +75,6 @@ export class LowerReductionNoopRecipe implements DecompositionRecipe {
         ]);
 
         builder.replaceAllUsesWith(Y, out);
-        op.remove();
+        builder.removeNode(op);
     }
 }

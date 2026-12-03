@@ -60,10 +60,10 @@ export class LowerModRecipe implements DecompositionRecipe {
         let multiplier: ConcreteValueNode;
 
         if (fmod === 0) {
-            // Módulo Matemático: A - B * floor(A / B)
+            // MÃ³dulo MatemÃ¡tico: A - B * floor(A / B)
             multiplier = builder.createOp("Floor", [div], {}, workExpectedOut)[0];
         } else {
-            // Módulo C/C++: A - B * trunc(A / B)
+            // MÃ³dulo C/C++: A - B * trunc(A / B)
             // Em ONNX fazemos: trunc(x) = sign(x) * floor(abs(x))
             const absDiv = builder.createOp("Abs", [div], {}, workExpectedOut)[0];
             const floorAbs = builder.createOp("Floor", [absDiv], {}, workExpectedOut)[0];
@@ -82,6 +82,6 @@ export class LowerModRecipe implements DecompositionRecipe {
             : sub;
 
         builder.replaceAllUsesWith(Y, finalResult);
-        node.remove();
+        builder.removeNode(node);
     }
 }

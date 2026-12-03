@@ -66,6 +66,6 @@ export class LowerDivRecipe implements DecompositionRecipe {
         const mulOut = builder.createOp("Mul", [A, reciprocalB], {}, finalOutput)[0];
 
         builder.replaceAllUsesWith(Y, mulOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

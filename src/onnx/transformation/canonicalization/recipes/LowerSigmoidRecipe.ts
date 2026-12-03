@@ -49,6 +49,6 @@ export class LowerSigmoidRecipe implements DecompositionRecipe {
         const DivOut = builder.createOp("Div", [oneConst, Addout], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, DivOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

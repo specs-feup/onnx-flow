@@ -40,6 +40,6 @@ export class LowerTanRecipe implements DecompositionRecipe {
         const DivOut = builder.createOp("Div", [SinOut, CosOut], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, DivOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

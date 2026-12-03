@@ -432,6 +432,6 @@ export class LowerAttentionRecipe implements DecompositionRecipe {
             builder.replaceAllUsesWith(outputs[3], qkCaptured);
         }
 
-        op.remove();
+        builder.removeNode(op);
     }
 }

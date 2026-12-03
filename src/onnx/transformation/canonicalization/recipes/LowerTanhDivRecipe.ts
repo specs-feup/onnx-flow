@@ -41,6 +41,6 @@ export class LowerTanhDivRecipe implements DecompositionRecipe {
         const DivOut = builder.createOp("Div", [SinhOut, CoshOut], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, DivOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

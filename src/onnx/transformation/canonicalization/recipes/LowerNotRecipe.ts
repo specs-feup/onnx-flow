@@ -44,6 +44,6 @@ export class LowerNotRecipe implements DecompositionRecipe {
         const XorOut = builder.createOp("Xor", [A, oneConst], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, XorOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

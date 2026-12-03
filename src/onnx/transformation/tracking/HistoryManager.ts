@@ -53,7 +53,8 @@ export class HistoryManager {
         const patch = this.undoStack.pop();
         if (!patch) return null;
 
-        patch.revert(this.graph);
+        const targetGraph = getPatchTargetGraph(patch) ?? this.graph;
+        patch.revert(targetGraph);
         this.redoStack.push(patch);
         this.rebuildNodeIndices();
 
@@ -69,7 +70,8 @@ export class HistoryManager {
         const patch = this.redoStack.pop();
         if (!patch) return null;
 
-        patch.apply(this.graph);
+        const targetGraph = getPatchTargetGraph(patch) ?? this.graph;
+        patch.apply(targetGraph);
         const stepIndex = this.undoStack.length;
         this.undoStack.push(patch);
         this.indexPatch(patch, stepIndex);
@@ -92,16 +94,12 @@ export class HistoryManager {
             };
         }
 
-        const targetTouched = this.undoStack[stepIndex].getTouchedNodeIds();
+        const targetPatch = this.undoStack[stepIndex];
         const blocking: number[] = [];
 
         for (let j = stepIndex + 1; j < this.undoStack.length; j++) {
-            const laterTouched = this.undoStack[j].getTouchedNodeIds();
-            for (const id of targetTouched) {
-                if (laterTouched.has(id)) {
-                    blocking.push(j);
-                    break;
-                }
+            if (targetPatch.conflictsWith(this.undoStack[j])) {
+                blocking.push(j);
             }
         }
 
@@ -119,6 +117,32 @@ export class HistoryManager {
     }
 
     /**
+     * Computes all later step indices (`> stepIndex`) that directly or transitively
+     * depend on `stepIndex`, returned in ascending order.
+     */
+    public getDependentSteps(stepIndex: number): number[] {
+        if (stepIndex < 0 || stepIndex >= this.undoStack.length) {
+            return [];
+        }
+
+        const dependent = new Set<number>();
+        const queue: number[] = [stepIndex];
+
+        while (queue.length > 0) {
+            const curr = queue.shift()!;
+            const currPatch = this.undoStack[curr];
+            for (let j = curr + 1; j < this.undoStack.length; j++) {
+                if (!dependent.has(j) && currPatch.conflictsWith(this.undoStack[j])) {
+                    dependent.add(j);
+                    queue.push(j);
+                }
+            }
+        }
+
+        return Array.from(dependent).sort((a, b) => a - b);
+    }
+
+    /**
      * Selectively reverts the patch at `stepIndex` when no subsequent patch depends on
      * any node it touched. Throws an error if dependent later steps exist.
      */
@@ -129,12 +153,41 @@ export class HistoryManager {
         }
 
         const [patch] = this.undoStack.splice(stepIndex, 1);
-        patch.revert(this.graph);
+        const targetGraph = getPatchTargetGraph(patch) ?? this.graph;
+        patch.revert(targetGraph);
         this.redoStack.push(patch);
         this.rebuildNodeIndices();
 
         inferShapes(this.graph);
         return patch;
+    }
+
+    /**
+     * Selectively reverts `stepIndex` together with its transitive cone of later dependent
+     * steps in reverse chronological order, leaving all unrelated steps intact.
+     * @returns The reverted `MutationPatch`es in the order they were undone.
+     */
+    public undoStepCascade(stepIndex: number): MutationPatch[] {
+        if (stepIndex < 0 || stepIndex >= this.undoStack.length) {
+            throw new Error(
+                `Step index ${stepIndex} is out of bounds (0..${this.undoStack.length - 1}).`,
+            );
+        }
+
+        const toUndo = [stepIndex, ...this.getDependentSteps(stepIndex)].sort((a, b) => b - a);
+        const reverted: MutationPatch[] = [];
+
+        for (const idx of toUndo) {
+            const [patch] = this.undoStack.splice(idx, 1);
+            const targetGraph = getPatchTargetGraph(patch) ?? this.graph;
+            patch.revert(targetGraph);
+            this.redoStack.push(patch);
+            reverted.push(patch);
+        }
+
+        this.rebuildNodeIndices();
+        inferShapes(this.graph);
+        return reverted;
     }
 
     /** Checks whether the most recent step touching `nodeId` can be selectively undone. */
@@ -162,6 +215,19 @@ export class HistoryManager {
         }
         const latestStep = entries[entries.length - 1].stepIndex;
         return this.undoStep(latestStep);
+    }
+
+    /**
+     * Selectively undoes the most recent transformation step touching `nodeId` along with
+     * any later dependent steps, leaving unrelated branches intact.
+     */
+    public undoNodeCascade(nodeId: string): MutationPatch[] {
+        const entries = this.nodeHistoryIndex.get(nodeId);
+        if (!entries || entries.length === 0) {
+            throw new Error(`No recorded history steps found for node '${nodeId}'.`);
+        }
+        const latestStep = entries[entries.length - 1].stepIndex;
+        return this.undoStepCascade(latestStep);
     }
 
     /** Returns the full global history of applied transformations. */

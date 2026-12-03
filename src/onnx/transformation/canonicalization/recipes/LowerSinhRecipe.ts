@@ -57,6 +57,6 @@ export class LowerSinhRecipe implements DecompositionRecipe {
         ])[0];
 
         builder.replaceAllUsesWith(Y, MulOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

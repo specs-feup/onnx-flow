@@ -134,6 +134,6 @@ export class LowerTensorScatterRecipe implements DecompositionRecipe {
         );
 
         builder.replaceAllUsesWith(Y, out);
-        op.remove();
+        builder.removeNode(op);
     }
 }

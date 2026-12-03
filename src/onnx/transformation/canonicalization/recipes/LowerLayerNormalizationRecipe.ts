@@ -102,6 +102,6 @@ export class LowerLayerNormalizationRecipe implements DecompositionRecipe {
             builder.replaceAllUsesWith(outputs[2], invStdDev);
         }
 
-        op.remove();
+        builder.removeNode(op);
     }
 }

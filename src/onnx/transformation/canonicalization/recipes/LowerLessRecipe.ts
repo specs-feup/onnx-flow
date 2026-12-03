@@ -40,6 +40,6 @@ export class LowerLessRecipe implements DecompositionRecipe {
         const GreaterOut = builder.createOp("Greater", [B, A], {}, Output)[0];
 
         builder.replaceAllUsesWith(Y, GreaterOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

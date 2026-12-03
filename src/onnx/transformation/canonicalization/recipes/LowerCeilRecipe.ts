@@ -40,6 +40,6 @@ export class LowerCeilRecipe implements DecompositionRecipe {
         const NegFloor = builder.createOp("Neg", [FloorNegA], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, NegFloor);
-        op.remove();
+        builder.removeNode(op);
     }
 }

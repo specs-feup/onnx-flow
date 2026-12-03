@@ -36,6 +36,6 @@ export class LowerIsNanRecipe implements DecompositionRecipe {
         const NotOut = builder.createOp("Not", [EqualOut], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, NotOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

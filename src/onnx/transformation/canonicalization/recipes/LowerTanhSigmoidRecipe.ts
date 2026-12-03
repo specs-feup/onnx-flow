@@ -55,6 +55,6 @@ export class LowerTanhSigmoidRecipe implements DecompositionRecipe {
         const AddOut = builder.createOp("Add", [MulSigmoid, minusOneConst], {}, output)[0];
 
         builder.replaceAllUsesWith(Y, AddOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }

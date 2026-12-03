@@ -71,6 +71,6 @@ export class LowerSignRecipe implements DecompositionRecipe {
         )[0];
 
         builder.replaceAllUsesWith(Y, WhereOut);
-        op.remove();
+        builder.removeNode(op);
     }
 }
