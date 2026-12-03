@@ -4,6 +4,32 @@ All notable changes to `@specs-feup/onnx-flow` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-03
+
+### Added
+- **Hardware-Oriented Multi-Level Lowering Foundations**:
+  - Added `LoopSemanticMeta` structured metadata on lowered `Loop` nodes (granularity, AGU pointer descriptors, carried state descriptors, parallel/reduction axes).
+  - Added `SpecializeShapesPass` for symbolic/dynamic dimension specialization.
+  - Added `LayoutLegalizationPass` (`NHWC` / `NCHW` layout legalization with automatic `Transpose` insertion and elimination).
+  - Added `VectorLoopLoweringPass` (SIMD vector loop lowering with diamond elementwise fusion) and `MatrixTileLoweringPass` (2D/3D matrix-tile micro-kernel lowering with `targetProfile` and `schedule` integration).
+- **ISA-Guided Recipe Selection**:
+  - Added `computeTargetLoweringDepths()`, `selectBestRecipeForTarget()`, `isOpTypeNativeForTarget()`, and `RecipeSelectionStrategy` (`"isa-guided" | "priority"`, defaulting to `"isa-guided"` when a `TargetProfile` is active) wired across `TargetProfile`, `DecompositionOptions`, `CanonicalizationPass`, `LoopChainFinder`, `LoopLoweringPass`, `PostLoopLoweringPass`, `OnnxGraphTransformer`, and CLI options.
+  - Registered `LowerTanhDivRecipe` and `LowerSqrtRecipe` in `createDefaultCanonicalizationRecipes()` so ISA-guided selection can choose shallower native decompositions (e.g., `Sinh`/`Cosh`/`Div` vs `Sigmoid`).
+- **Localized Opportunity Discovery & Reversible Selective/Cascade Undo**:
+  - Added `DiscoverableGraphPass` (`isDiscoverableGraphPass()`) and enriched `TransformationOpportunity` with optional provenance metadata (`passName`, `sourceNodeIds`, `sourceOpTypes`, `scopeTag`, `targetGraph`).
+  - Implemented non-mutating `findOpportunities(graph)` on `CanonicalizationPass` (with `{ allMatchingRecipes?: boolean }`, ordered by active `recipeSelection`), `ConvBnFoldingPass`, `LoopLoweringPass`, `LoopTilingPass`, `VectorLoopLoweringPass`, and `MatrixTileLoweringPass`.
+  - Added precise conflict detection on `MutationPatch` (distinguishing read-only fan-out inputs and ephemeral net-zero scratch nodes), nested-region undo/redo/selective-undo targeting, and transitive cascade rollback (`getDependentSteps()`, `undoStepCascade()`, `undoNodeCascade()`) on `HistoryManager`.
+- **External Tooling APIs**:
+  - Exported `OpRegistry.getAllLatestSchemas()` for downstream visualizers and editors.
+
+### Deprecated
+- Deprecated the embedded `src/explorer/` server/session modules and the `--interactive` CLI flag in favor of the standalone `@specs-feup/onnx-flow-explorer` package.
+
+### Fixed
+- Fixed 55 canonicalization recipes calling `node.remove()` directly instead of `builder.removeNode(...)`, restoring full reversibility under `HistoryManager`.
+- Fixed `restoreSnapshot()` and `UpdateNodeInputsAction` in `GraphActions.ts` to re-wrap restored `OperationNode` inputs as typed `TensorNode` / `ConstantNode` / `RegionArgumentNode` instances rather than raw `BaseNode.Class` wrappers.
+- Fixed `PostLoopLoweringPass` to respect `targetProfile` for `Expand` and `Pad`, and fixed CSE graph-output reuse and early-exit `Loop` shape inference.
+
 ## [1.1.3] - 2026-11-30
 
 ### Fixed
