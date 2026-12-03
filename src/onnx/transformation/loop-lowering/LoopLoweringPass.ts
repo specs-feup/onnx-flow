@@ -1,12 +1,13 @@
 import type OnnxGraph from "../../ir/OnnxGraph.js";
 import OperationNode from "../../ir/OperationNode.js";
-import { BaseGraphPass } from "../GraphPass.js";
+import { BaseGraphPass, type DiscoverableGraphPass } from "../GraphPass.js";
 import { LoopFusionMatcher } from "./LoopFusionMatcher.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
 import { IndexingMode, type RecipeFilterOptions } from "../../../DecompositionOptions.js";
 import type { ScheduleConfig } from "../schedule/Schedule.js";
-import type { RecipeSelectionStrategy, TargetProfile } from "../TargetProfile.js";
+import type { TargetProfile, RecipeSelectionStrategy } from "../TargetProfile.js";
+import type { TransformationOpportunity } from "../TransformationOpportunity.js";
 import inferShapes, { propagateToRegion } from "../../schema/InferShapes.js";
 import { assignRegionScopeTag, getRegionScopeTag } from "../../utils/index.js";
 
@@ -41,7 +42,7 @@ export interface LoopLoweringPassOptions {
  * so operations emitted inside outer loops (such as `MatMul`/`Add` inside `RNN`/`GRU`/`LSTM`
  * or native ONNX `Loop`/`If` subgraphs) are lowered into nested explicit `Loop`s.
  */
-export class LoopLoweringPass extends BaseGraphPass {
+export class LoopLoweringPass extends BaseGraphPass implements DiscoverableGraphPass {
     public override readonly name = "LoopLoweringV2";
 
     constructor(
@@ -54,6 +55,15 @@ export class LoopLoweringPass extends BaseGraphPass {
         },
     ) {
         super();
+    }
+
+    /** Discovers all single-op or fused loop-lowering opportunities at the current graph level. */
+    public findOpportunities(graph: OnnxGraph.Class): TransformationOpportunity[] {
+        const matcher = new LoopFusionMatcher({
+            ...this.options,
+            inRegion: this.options.inRegion === true,
+        });
+        return matcher.findOpportunities(graph);
     }
 
     public override run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {

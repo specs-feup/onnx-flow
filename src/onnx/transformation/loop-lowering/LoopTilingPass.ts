@@ -1,6 +1,6 @@
 import Graph from "@specs-feup/flow/graph/Graph";
 import OnnxGraph from "../../ir/OnnxGraph.js";
-import type { GraphPass } from "../PassManager.js";
+import type { DiscoverableGraphPass } from "../GraphPass.js";
 import OperationNode from "../../ir/OperationNode.js";
 import TensorNode from "../../ir/TensorNode.js";
 import ConstantNode from "../../ir/ConstantNode.js";
@@ -30,7 +30,7 @@ export interface LoopTilingOptions {
  * nest with tile size `T`, bubbling inner `RegionArgumentNode` captures upward and
  * remapping `iter -> outerIter * T + innerIter` when the inner body reads the loop index.
  */
-export class LoopTilingPass implements GraphPass {
+export class LoopTilingPass implements DiscoverableGraphPass {
     public readonly name = "LoopTiling";
     private tileSize: number;
 

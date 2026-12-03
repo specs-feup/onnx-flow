@@ -1,6 +1,7 @@
 import type OnnxGraph from "../ir/OnnxGraph.js";
 import { getSubgraphMeta } from "../ir/GraphBuilder.js";
 import type { HistoryManager } from "./tracking/HistoryManager.js";
+import type { TransformationOpportunity } from "./TransformationOpportunity.js";
 
 /**
  * Contract for a single compiler pass over an `OnnxGraph`.
@@ -15,6 +16,24 @@ export interface GraphPass {
      * @returns `true` if the graph was mutated, `false` otherwise.
      */
     run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean;
+}
+
+/**
+ * Optional extension of `GraphPass` for decision-point passes that can expose atomic,
+ * non-mutating `TransformationOpportunity` candidates for interactive exploration or
+ * design-space search (DSE) in addition to batch `run()`.
+ */
+export interface DiscoverableGraphPass extends GraphPass {
+    /**
+     * Inspects `graph` without mutating it and returns all currently applicable
+     * atomic transformation opportunities.
+     */
+    findOpportunities(graph: OnnxGraph.Class): TransformationOpportunity[];
+}
+
+/** Type guard checking whether `pass` implements `DiscoverableGraphPass`. */
+export function isDiscoverableGraphPass(pass: GraphPass): pass is DiscoverableGraphPass {
+    return typeof (pass as Partial<DiscoverableGraphPass>).findOpportunities === "function";
 }
 
 /**

@@ -11,7 +11,9 @@ import { OpRegistry } from "../../schema/OpRegistry.js";
 import { OpCategory } from "../../schema/OpSchema.js";
 import { IndexingMode } from "../../../DecompositionOptions.js";
 import { isOpNativeForLoopLowering, type TargetProfile } from "../TargetProfile.js";
-import type { GraphPass } from "../GraphPass.js";
+import type { DiscoverableGraphPass } from "../GraphPass.js";
+import type { GraphBuilder } from "../../ir/GraphBuilder.js";
+import { TransformationOpportunity } from "../TransformationOpportunity.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
 import {
@@ -62,7 +64,7 @@ function product(dims: readonly number[]): number {
  * vector chunks (`granularity: "vector"`), with exact tail padding/slicing when
  * `totalElems % V !== 0` and native ONNX scan-output stacking.
  */
-export class VectorLoopLoweringPass implements GraphPass {
+export class VectorLoopLoweringPass implements DiscoverableGraphPass {
     public readonly name = "VectorLoopLowering";
     private readonly vectorWidth: number;
     private readonly fuse: boolean;
@@ -83,17 +85,24 @@ export class VectorLoopLoweringPass implements GraphPass {
         }
     }
 
-    public run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
+    private discoverClusters(graph: OnnxGraph.Class): {
+        readonly clusterOps: OperationNode.Class[];
+        readonly outDims: number[];
+        readonly totalElems: number;
+    }[] {
         const registry = OpRegistry.getInstance();
         const opset = graph.getTargetOpset();
-        const V = this.vectorWidth;
 
         const topoOps = topologicalSortOperationNodes(graph);
         const topoRank = new Map<string, number>();
         topoOps.forEach((op, idx) => topoRank.set(op.id, idx));
         const capturedIds = collectCapturedIds(graph);
         const consumed = new Set<string>();
-        let changed = false;
+        const clusters: {
+            readonly clusterOps: OperationNode.Class[];
+            readonly outDims: number[];
+            readonly totalElems: number;
+        }[] = [];
 
         // Walk in reverse topological order so each unconsumed eligible sink grows a
         // maximal single-output convex elementwise DAG (supporting diamonds like Relu
@@ -159,6 +168,41 @@ export class VectorLoopLoweringPass implements GraphPass {
                 consumed.add(op.id);
             }
 
+            clusters.push({ clusterOps, outDims, totalElems });
+        }
+
+        return clusters;
+    }
+
+    /** Discovers all eligible `[V]` vector-loop lowering opportunities without mutating `graph`. */
+    public findOpportunities(graph: OnnxGraph.Class): TransformationOpportunity[] {
+        const V = this.vectorWidth;
+        return this.discoverClusters(graph).map(({ clusterOps, outDims, totalElems }) => {
+            const ids = clusterOps.map((o) => o.id);
+            const types = clusterOps.map((o) => o.type);
+            return new TransformationOpportunity(
+                "VectorLoopLowering",
+                ids.join(","),
+                `Lower ${types.join("->")} into [V=${V}] vector Loop`,
+                (builder) => {
+                    this.lowerChain(graph, clusterOps, outDims, totalElems, V, undefined, builder);
+                },
+                {
+                    passName: this.name,
+                    sourceNodeIds: ids,
+                    sourceOpTypes: types,
+                    scopeTag: `vec_${clusterOps[0].id}`,
+                    targetGraph: graph,
+                },
+            );
+        });
+    }
+
+    public run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
+        const V = this.vectorWidth;
+        let changed = false;
+
+        for (const { clusterOps, outDims, totalElems } of this.discoverClusters(graph)) {
             if (this.lowerChain(graph, clusterOps, outDims, totalElems, V, historyManager)) {
                 changed = true;
             }
@@ -231,6 +275,7 @@ export class VectorLoopLoweringPass implements GraphPass {
         totalElems: number,
         V: number,
         historyManager?: HistoryManager,
+        externalBuilder?: GraphBuilder,
     ): boolean {
         const rootOp = chain[0];
         const finalOp = chain[chain.length - 1];
@@ -248,12 +293,14 @@ export class VectorLoopLoweringPass implements GraphPass {
         }
 
         const needsOnePad = chain.some((o) => NON_ZERO_TAIL_PAD_OPS.has(o.type));
-        const tb = new TrackedGraphBuilder(
-            graph,
-            `VectorLoop_${rootOp.id}`,
-            `Lower ${chain.map((o) => o.type).join("->")} into [V=${V}] vector Loop`,
-            `vec_${rootOp.id}`,
-        );
+        const tb: GraphBuilder =
+            externalBuilder ??
+            new TrackedGraphBuilder(
+                graph,
+                `VectorLoop_${rootOp.id}`,
+                `Lower ${chain.map((o) => o.type).join("->")} into [V=${V}] vector Loop`,
+                `vec_${rootOp.id}`,
+            );
 
         // Prepare external inputs outside the loop
         const preparedExternal = new Map<
@@ -458,7 +505,11 @@ export class VectorLoopLoweringPass implements GraphPass {
         tb.replaceAllUsesWith(finalOut, unpacked, toRemove);
         tb.removeNodes(toRemove);
 
-        if (historyManager !== undefined) {
+        if (
+            externalBuilder === undefined &&
+            historyManager !== undefined &&
+            tb instanceof TrackedGraphBuilder
+        ) {
             historyManager.pushPatch(
                 tb.commitPatch({
                     passName: this.name,

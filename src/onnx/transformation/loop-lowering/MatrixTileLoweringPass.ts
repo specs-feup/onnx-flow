@@ -7,7 +7,9 @@ import {
     type ValueNode,
 } from "../../ir/OnnxTypes.js";
 import { IndexingMode } from "../../../DecompositionOptions.js";
-import type { GraphPass } from "../GraphPass.js";
+import type { DiscoverableGraphPass } from "../GraphPass.js";
+import type { GraphBuilder } from "../../ir/GraphBuilder.js";
+import { TransformationOpportunity } from "../TransformationOpportunity.js";
 import { isOpNativeForLoopLowering, type TargetProfile } from "../TargetProfile.js";
 import { lookupScheduleMap, type ScheduleConfig } from "../schedule/Schedule.js";
 import { TrackedGraphBuilder } from "../tracking/TrackedGraphBuilder.js";
@@ -61,7 +63,7 @@ function dimsEqual(a: readonly number[], b: readonly number[]): boolean {
  * compile time via `ConstantFoldingPass`. Non-multiple dimensions are zero-padded and
  * sliced back to exact output shapes (100% valid executable ONNX).
  */
-export class MatrixTileLoweringPass implements GraphPass {
+export class MatrixTileLoweringPass implements DiscoverableGraphPass {
     public readonly name = "MatrixTileLowering";
     private readonly tm: number;
     private readonly tn: number;
@@ -96,6 +98,80 @@ export class MatrixTileLoweringPass implements GraphPass {
         }
     }
 
+    private canTileOp(op: OperationNode.Class): boolean {
+        if (op.type !== "MatMul") return false;
+        if (op.getMetadata("tiledMatrixKernel") === true) return false;
+        const stopPhase = lookupScheduleMap(this.schedule?.stopAt, op);
+        if (stopPhase === "none" || stopPhase === "canonicalization") return false;
+        const preferred = lookupScheduleMap(this.schedule?.recipeOverrides, op);
+        if (preferred !== undefined && preferred !== "MatrixTileLowering") return false;
+        if (
+            preferred === undefined &&
+            this.targetProfile !== undefined &&
+            isOpNativeForLoopLowering(this.targetProfile, op)
+        ) {
+            return false;
+        }
+        const ins = op.getInputs();
+        const outs = op.getOutputs();
+        if (!ins || ins.length < 2 || outs.length !== 1) return false;
+
+        const aDims = toStaticShape(ins[0].shape);
+        const bDims = toStaticShape(ins[1].shape);
+        const outDims = toStaticShape(outs[0].shape);
+        if (
+            aDims.length < 2 ||
+            bDims.length < 2 ||
+            aDims.includes(-1) ||
+            bDims.includes(-1) ||
+            outDims.includes(-1)
+        ) {
+            return false;
+        }
+
+        const M = aDims[aDims.length - 2];
+        const K = aDims[aDims.length - 1];
+        const Kb = bDims[bDims.length - 2];
+        const N = bDims[bDims.length - 1];
+        if (K !== Kb || M <= 0 || N <= 0 || K <= 0) return false;
+
+        const aBatch = aDims.slice(0, -2);
+        const bBatch = bDims.slice(0, -2);
+        const aBatchTotal = product(aBatch);
+        const bBatchTotal = product(bBatch);
+        if (!dimsEqual(aBatch, bBatch) && bBatchTotal !== 1) return false;
+        if (aBatchTotal === 1 && M === this.tm && N === this.tn && K === this.tk) {
+            return false;
+        }
+        return true;
+    }
+
+    /** Discovers all eligible static `MatMul` tiling opportunities without mutating `graph`. */
+    public findOpportunities(graph: OnnxGraph.Class): TransformationOpportunity[] {
+        const opportunities: TransformationOpportunity[] = [];
+        for (const op of topologicalSortOperationNodes(graph)) {
+            if (!graph.hasNode(op.id) || !this.canTileOp(op)) continue;
+            opportunities.push(
+                new TransformationOpportunity(
+                    "MatrixTileLowering",
+                    op.id,
+                    `Lower MatMul '${op.id}' to [${this.tm}x${this.tn}x${this.tk}] blocked tile Loops`,
+                    (builder) => {
+                        this.tryLowerMatMul(graph, op, undefined, builder);
+                    },
+                    {
+                        passName: this.name,
+                        sourceNodeIds: [op.id],
+                        sourceOpTypes: [op.type],
+                        scopeTag: `mtile_${op.id}`,
+                        targetGraph: graph,
+                    },
+                ),
+            );
+        }
+        return opportunities;
+    }
+
     public run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
         let changed = false;
         const topoOps = topologicalSortOperationNodes(graph);
@@ -126,6 +202,7 @@ export class MatrixTileLoweringPass implements GraphPass {
         graph: OnnxGraph.Class,
         op: OperationNode.Class,
         historyManager?: HistoryManager,
+        externalBuilder?: GraphBuilder,
     ): boolean {
         const ins = op.getInputs();
         const outs = op.getOutputs();
@@ -183,12 +260,14 @@ export class MatrixTileLoweringPass implements GraphPass {
         const nPad = Npad - N;
         const kPad = Kpad - K;
 
-        const tb = new TrackedGraphBuilder(
-            graph,
-            `MatrixTile_${op.id}`,
-            `Lower MatMul '${op.id}' to [${Tm}x${Tn}x${Tk}] blocked tile Loops`,
-            `mtile_${op.id}`,
-        );
+        const tb: GraphBuilder =
+            externalBuilder ??
+            new TrackedGraphBuilder(
+                graph,
+                `MatrixTile_${op.id}`,
+                `Lower MatMul '${op.id}' to [${Tm}x${Tn}x${Tk}] blocked tile Loops`,
+                `mtile_${op.id}`,
+            );
 
         // 1. Pack A -> [BTotal * mTiles * kTiles, Tm, Tk]
         let a3d = tb.createOp(
@@ -468,7 +547,11 @@ export class MatrixTileLoweringPass implements GraphPass {
         tb.replaceAllUsesWith(outNode, finalOut, toRemove as ConcreteValueNode[]);
         tb.removeNodes(toRemove as (OperationNode.Class | ConcreteValueNode)[]);
 
-        if (historyManager !== undefined) {
+        if (
+            externalBuilder === undefined &&
+            historyManager !== undefined &&
+            tb instanceof TrackedGraphBuilder
+        ) {
             historyManager.pushPatch(
                 tb.commitPatch({
                     passName: this.name,

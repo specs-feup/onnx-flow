@@ -11,7 +11,9 @@ import {
     topologicalSortOperationNodes,
     toStaticShape,
 } from "../../utils/index.js";
-import { BaseGraphPass } from "../GraphPass.js";
+import { BaseGraphPass, type DiscoverableGraphPass } from "../GraphPass.js";
+import type { GraphBuilder } from "../../ir/GraphBuilder.js";
+import { TransformationOpportunity } from "../TransformationOpportunity.js";
 import type { HistoryManager } from "../tracking/HistoryManager.js";
 import {
     asRewritableIntermediate,
@@ -34,8 +36,42 @@ import {
  * When a `HistoryManager` is passed to `run()`, all mutations go through
  * `TrackedGraphBuilder` so the fold is 100% reversible via `historyManager.undo()`.
  */
-export class ConvBnFoldingPass extends BaseGraphPass {
+export class ConvBnFoldingPass extends BaseGraphPass implements DiscoverableGraphPass {
     public override readonly name = "ConvBnFolding";
+
+    /** Discovers all foldable `Conv + BatchNormalization` pairs without mutating `graph`. */
+    public findOpportunities(graph: OnnxGraph.Class): TransformationOpportunity[] {
+        const capturedIds = collectCapturedIds(graph);
+        const opportunities: TransformationOpportunity[] = [];
+
+        for (const bnOp of topologicalSortOperationNodes(graph)) {
+            if (!graph.hasNode(bnOp.id) || bnOp.type !== "BatchNormalization") continue;
+            const matched = this.matchConvBn(bnOp, capturedIds);
+            if (matched === undefined) continue;
+
+            const convId = matched.convOp.id;
+            const bnId = bnOp.id;
+            opportunities.push(
+                new TransformationOpportunity(
+                    "ConvBnFolding",
+                    `${convId},${bnId}`,
+                    `Fold BatchNormalization '${bnId}' into Conv '${convId}'`,
+                    (builder) => {
+                        this.applyFold(matched, graph, capturedIds, builder);
+                    },
+                    {
+                        passName: this.name,
+                        sourceNodeIds: [convId, bnId],
+                        sourceOpTypes: ["Conv", "BatchNormalization"],
+                        scopeTag: `conv_bn_${convId}`,
+                        targetGraph: graph,
+                    },
+                ),
+            );
+        }
+
+        return opportunities;
+    }
 
     public override run(graph: OnnxGraph.Class, historyManager?: HistoryManager): boolean {
         let changed = this.runOnRegions(graph, historyManager);
@@ -51,30 +87,25 @@ export class ConvBnFoldingPass extends BaseGraphPass {
         return changed;
     }
 
-    private tryFoldConvBn(
-        bnOp: OperationNode.Class,
-        graph: OnnxGraph.Class,
-        capturedIds: Set<string>,
-        historyManager?: HistoryManager,
-    ): boolean {
+    private matchConvBn(bnOp: OperationNode.Class, capturedIds: Set<string>) {
         // Inference-mode BN only (single output Y, 5 inputs: X, scale, B, mean, var)
         const bnOutputs = bnOp.getOutputs();
         const bnInputs = bnOp.getInputs();
-        if (bnOutputs.length !== 1 || !bnInputs || bnInputs.length !== 5) return false;
+        if (bnOutputs.length !== 1 || !bnInputs || bnInputs.length !== 5) return undefined;
 
         const [bnX, scaleNode, bnBiasNode, meanNode, varNode] = bnInputs;
         const convOut = asRewritableIntermediate(bnX, capturedIds);
-        if (convOut === undefined) return false;
+        if (convOut === undefined) return undefined;
 
         // Conv output must feed ONLY this BatchNormalization node
         const convConsumers = convOut.outgoers.targets.filterIs(OperationNode).toArray();
-        if (convConsumers.length !== 1 || convConsumers[0].id !== bnOp.id) return false;
+        if (convConsumers.length !== 1 || convConsumers[0].id !== bnOp.id) return undefined;
 
         const convOp = convOut.incomers.sources.filterIs(OperationNode).first();
-        if (convOp === undefined || convOp.type !== "Conv") return false;
+        if (convOp === undefined || convOp.type !== "Conv") return undefined;
 
         const convInputs = convOp.getInputs();
-        if (!convInputs || convInputs.length < 2) return false;
+        if (!convInputs || convInputs.length < 2) return undefined;
         const convData = convInputs[0];
         const weightNode = convInputs[1];
         const convBiasNode = convInputs.length >= 3 ? convInputs[2] : undefined;
@@ -86,17 +117,17 @@ export class ConvBnFoldingPass extends BaseGraphPass {
             !meanNode.is(ConstantNode) ||
             !varNode.is(ConstantNode)
         ) {
-            return false;
+            return undefined;
         }
         if (convBiasNode !== undefined && !convBiasNode.is(ConstantNode)) {
-            return false;
+            return undefined;
         }
 
         const dtype = weightNode.literalType;
-        if (dtype !== DataType.FLOAT && dtype !== DataType.DOUBLE) return false;
+        if (dtype !== DataType.FLOAT && dtype !== DataType.DOUBLE) return undefined;
 
         const wShape = toStaticShape(weightNode.shape);
-        if (wShape.length < 3 || wShape.includes(-1)) return false;
+        if (wShape.length < 3 || wShape.includes(-1)) return undefined;
         const outChannels = wShape[0];
         const perChannelElems = wShape.slice(1).reduce((a, b) => a * b, 1);
 
@@ -119,13 +150,13 @@ export class ConvBnFoldingPass extends BaseGraphPass {
             meanVals.length !== outChannels ||
             varVals.length !== outChannels
         ) {
-            return false;
+            return undefined;
         }
         if (
             convBiasNode !== undefined &&
             (convBiasVals === undefined || convBiasVals.length !== outChannels)
         ) {
-            return false;
+            return undefined;
         }
 
         const epsilon = getFloatAttr(bnOp, "epsilon", 1e-5);
@@ -134,7 +165,7 @@ export class ConvBnFoldingPass extends BaseGraphPass {
 
         for (let c = 0; c < outChannels; c++) {
             const denomSq = varVals[c] + epsilon;
-            if (!(denomSq > 0) || !Number.isFinite(denomSq)) return false;
+            if (!(denomSq > 0) || !Number.isFinite(denomSq)) return undefined;
             const factor = scaleVals[c] / Math.sqrt(denomSq);
             const origB = convBiasVals !== undefined ? convBiasVals[c] : 0;
             foldedB[c] = (origB - meanVals[c]) * factor + bnBiasVals[c];
@@ -145,15 +176,50 @@ export class ConvBnFoldingPass extends BaseGraphPass {
             }
         }
 
-        const bnOpId = bnOp.id;
-        const builder = createOptimizationBuilder(
-            graph,
-            `ConvBnFolding_${convOp.id}_${bnOpId}`,
-            `Fold BatchNormalization '${bnOpId}' into Conv '${convOp.id}'`,
-            `conv_bn_${convOp.id}`,
-            historyManager !== undefined,
-            historyManager,
-        );
+        return {
+            bnOp,
+            bnOut: bnOutputs[0],
+            convOp,
+            convOut,
+            convData,
+            weightNode,
+            convBiasNode,
+            scaleNode,
+            bnBiasNode,
+            meanNode,
+            varNode,
+            dtype,
+            wShape,
+            outChannels,
+            foldedW,
+            foldedB,
+        };
+    }
+
+    private applyFold(
+        matched: NonNullable<ReturnType<ConvBnFoldingPass["matchConvBn"]>>,
+        graph: OnnxGraph.Class,
+        capturedIds: Set<string>,
+        builder: GraphBuilder,
+    ): void {
+        const {
+            bnOp,
+            bnOut,
+            convOp,
+            convOut,
+            convData,
+            weightNode,
+            convBiasNode,
+            scaleNode,
+            bnBiasNode,
+            meanNode,
+            varNode,
+            dtype,
+            wShape,
+            outChannels,
+            foldedW,
+            foldedB,
+        } = matched;
 
         const newW = builder.createConstant(
             `w_folded_${convOp.id}`,
@@ -179,7 +245,6 @@ export class ConvBnFoldingPass extends BaseGraphPass {
         builder.addEdge(newB, convOp, dtype, [outChannels]);
 
         // Rewire BN output uses to Conv's output tensor and remove BN
-        const bnOut = bnOutputs[0];
         for (const e of convOut.outgoers.toArray()) {
             if (e.target.id === bnOp.id && e.is(OnnxEdge)) builder.removeEdge(e.as(OnnxEdge));
         }
@@ -204,10 +269,33 @@ export class ConvBnFoldingPass extends BaseGraphPass {
         cleanupOrphanConstant(bnBiasNode, graph, capturedIds, builder);
         cleanupOrphanConstant(meanNode, graph, capturedIds, builder);
         cleanupOrphanConstant(varNode, graph, capturedIds, builder);
+    }
+
+    private tryFoldConvBn(
+        bnOp: OperationNode.Class,
+        graph: OnnxGraph.Class,
+        capturedIds: Set<string>,
+        historyManager?: HistoryManager,
+    ): boolean {
+        const matched = this.matchConvBn(bnOp, capturedIds);
+        if (matched === undefined) return false;
+
+        const bnOpId = bnOp.id;
+        const convOpId = matched.convOp.id;
+        const builder = createOptimizationBuilder(
+            graph,
+            `ConvBnFolding_${convOpId}_${bnOpId}`,
+            `Fold BatchNormalization '${bnOpId}' into Conv '${convOpId}'`,
+            `conv_bn_${convOpId}`,
+            historyManager !== undefined,
+            historyManager,
+        );
+
+        this.applyFold(matched, graph, capturedIds, builder);
 
         commitOptimizationPatch(builder, historyManager, {
             passName: this.name,
-            sourceNodeIds: [convOp.id, bnOpId],
+            sourceNodeIds: [convOpId, bnOpId],
             sourceOpTypes: ["Conv", "BatchNormalization"],
         });
 
